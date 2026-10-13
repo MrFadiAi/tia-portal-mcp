@@ -452,6 +452,66 @@ public class BlockSourceReconstructorTests
         Assert.Contains("\"DATA ANALOOG\".CHAMPIGNON", src);
     }
 
+    // ---- SCL call-parameter EXPRESSIONS (the NOT bug) ----------------------------
+    // Real shape (verified against a live V18 export of FC_ALARM_AFHANDELING,
+    // 2026-10-13): an SCL call parameter carries a full expression token stream —
+    // Token(OR/NOT/AND/=/<>/parens), Blank, NewLine, multiple Accesses — not just one
+    // value Access. AppendCall kept ONLY the Access children, gluing operands together
+    // (I_1 := "A""B") and silently dropping every NOT/AND/OR/paren/comparison — which
+    // made the AI tell the user their NOT inversions were MISSING (a false finding the
+    // user had to correct by pasting the real code).
+
+    private static string SclBlock(string structuredTextInner)
+        => "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Document>"
+           + "<SW.Blocks.FC ID=\"0\"><AttributeList><Name>TestScl</Name>"
+           + "<ProgrammingLanguage>SCL</ProgrammingLanguage></AttributeList>"
+           + "<ObjectList><SW.Blocks.CompileUnit ID=\"1\"><AttributeList><NetworkSource>"
+           + "<StructuredText>" + structuredTextInner + "</StructuredText>"
+           + "</NetworkSource></AttributeList></SW.Blocks.CompileUnit></ObjectList></SW.Blocks.FC></Document>";
+
+    [Fact]
+    public void Scl_Call_Parameter_Keeps_OR_NOT_And_Separates_Operands()
+    {
+        var call =
+            "<Access Scope=\"Call\"><CallInfo Name=\"FB_ALARM_V1.2\" BlockType=\"FB\">"
+            + "<Token Text=\"(\"/>"
+            + "<Parameter Name=\"I_1\">"
+            + "<Token Text=\":=\"/>"
+            + Global("NOODSTOP DRAADLOZE AFSTANDBEDIENING OK")
+            + "<Blank Num=\"1\"/><Token Text=\"OR\"/><Blank Num=\"1\"/><Token Text=\"NOT\"/><Blank Num=\"1\"/>"
+            + Global("DB_STATUS", "DRAADLOZE_BEDIENING_ACTIEF")
+            + "</Parameter>"
+            + "</CallInfo></Access>";
+
+        var src = Reconstruct(SclBlock(call), "SCL");
+
+        Assert.Contains(
+            "I_1 := \"NOODSTOP DRAADLOZE AFSTANDBEDIENING OK\" OR NOT \"DB_STATUS\".DRAADLOZE_BEDIENING_ACTIEF",
+            src);
+    }
+
+    [Fact]
+    public void Scl_Call_Parameter_Keeps_Parens_Comparisons_And_Literals()
+    {
+        var call =
+            "<Access Scope=\"Call\"><CallInfo Name=\"FB_ALARM_V1.2\" BlockType=\"FB\">"
+            + "<Parameter Name=\"I_2\">"
+            + "<Token Text=\":=\"/>"
+            + "<Token Text=\"NOT\"/><Blank Num=\"1\"/><Token Text=\"(\"/>"
+            + Local("ZIET_GEEN_LADE_ACTIEF")
+            + "<Blank Num=\"1\"/><Token Text=\"AND\"/><Blank Num=\"1\"/><Token Text=\"(\"/>"
+            + Local("LAAG")
+            + "<Blank Num=\"1\"/><Token Text=\"=\"/><Blank Num=\"1\"/>"
+            + Constant("1")
+            + "<Token Text=\")\"/><Token Text=\")\"/>"
+            + "</Parameter>"
+            + "</CallInfo></Access>";
+
+        var src = Reconstruct(SclBlock(call), "SCL");
+
+        Assert.Contains("I_2 := NOT (#ZIET_GEEN_LADE_ACTIEF AND (#LAAG = 1))", src);
+    }
+
     // ---- jump labels ------------------------------------------------------------
     // Real TIA Openness encodings (verified against a live V18 export of
     // PLF-01A-PLC_9/PUTBAND, 2026-09-07):

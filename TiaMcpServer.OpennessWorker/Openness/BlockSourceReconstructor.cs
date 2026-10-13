@@ -583,15 +583,41 @@ internal static class BlockSourceReconstructor
             foreach (var parameter in info.Elements().Where(e => e.Name.LocalName == "Parameter"))
             {
                 var pname = parameter.Attribute("Name")?.Value ?? string.Empty;
-                sb.Append('\n').Append("      ").Append(pname).Append(" := ");
-                foreach (var child in parameter.Elements())
+                // Output parameters assign with "=>" instead of ":=" — pick the separator
+                // from the parameter's own assignment token.
+                var separator = " := ";
+                foreach (var token in parameter.Elements().Where(e => e.Name.LocalName == "Token"))
                 {
-                    if (child.Name.LocalName == "Access")
+                    var text = token.Attribute("Text")?.Value;
+                    if (text == ":=" || text == "=>")
                     {
-                        AppendOperand(sb, child);
+                        separator = " " + text + " ";
+                        break;
                     }
                 }
-                // Unconnected parameter (no <Access>) leaves a bare " := " — rare,
+
+                sb.Append('\n').Append("      ").Append(pname).Append(separator);
+                foreach (var child in parameter.Elements())
+                {
+                    // SCL call parameters carry full EXPRESSIONS — Token (OR/NOT/AND/=/
+                    // parens), Blank, NewLine, comments and multiple Accesses — not just
+                    // one value Access. Rendering only the Access children glued operands
+                    // together ("A""B") and silently dropped every NOT/AND/paren/comparison,
+                    // which made the AI report the user's NOT inversions as missing (false
+                    // finding, chat 5332e496). Render every child through the SCL token
+                    // renderer; only the assignment token is skipped — already emitted above.
+                    if (child.Name.LocalName == "Token")
+                    {
+                        var text = child.Attribute("Text")?.Value;
+                        if (text == ":=" || text == "=>")
+                        {
+                            continue;
+                        }
+                    }
+
+                    AppendSclPart(sb, child);
+                }
+                // Unconnected parameter (no <Access>) leaves a bare separator — rare,
                 // and still better than silently dropping it.
             }
         }
