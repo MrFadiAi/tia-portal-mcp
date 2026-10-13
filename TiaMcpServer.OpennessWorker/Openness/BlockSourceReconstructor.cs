@@ -34,6 +34,28 @@ internal static class BlockSourceReconstructor
         ["SUB_R"]    = "-R",
         ["MUL_R"]    = "*R",
         ["DIV_R"]    = "/R",
+        // Comparisons: TIA exports them under internal box names (EQ_I/NE_I/...) while the
+        // STL editor shows real mnemonics (==I/<>I/...). Left unmapped, the reconstructed
+        // code taught the agent the internal names and it wrote EQ_I back into code it
+        // showed the user — "EQ_I instead of ==I" (user-reported, 2026-10-13).
+        ["EQ_I"]     = "==I",
+        ["EQ_D"]     = "==D",
+        ["EQ_R"]     = "==R",
+        ["NE_I"]     = "<>I",
+        ["NE_D"]     = "<>D",
+        ["NE_R"]     = "<>R",
+        ["GT_I"]     = ">I",
+        ["GT_D"]     = ">D",
+        ["GT_R"]     = ">R",
+        ["LT_I"]     = "<I",
+        ["LT_D"]     = "<D",
+        ["LT_R"]     = "<R",
+        ["GE_I"]     = ">=I",
+        ["GE_D"]     = ">=D",
+        ["GE_R"]     = ">=R",
+        ["LE_I"]     = "<=I",
+        ["LE_D"]     = "<=D",
+        ["LE_R"]     = "<=R",
         ["Rise"]     = "FP",
         ["Fall"]     = "FN",
         ["OnDelay"]  = "SD",

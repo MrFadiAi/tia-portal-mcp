@@ -139,10 +139,32 @@ public class BlockSourceReconstructorTests
     [InlineData("Fall", "FN")]
     [InlineData("OnDelay", "SD")]
     [InlineData("OffDelay", "SF")]
+    // Comparisons — TIA's internal box names must render as real STL mnemonics; left raw
+    // the agent learned EQ_I/NE_I and wrote them into code it showed the user.
+    [InlineData("EQ_I", "==I")]
+    [InlineData("EQ_D", "==D")]
+    [InlineData("EQ_R", "==R")]
+    [InlineData("NE_I", "<>I")]
+    [InlineData("NE_D", "<>D")]
+    [InlineData("NE_R", "<>R")]
+    [InlineData("GT_I", ">I")]
+    [InlineData("GT_D", ">D")]
+    [InlineData("GT_R", ">R")]
+    [InlineData("LT_I", "<I")]
+    [InlineData("LT_D", "<D")]
+    [InlineData("LT_R", "<R")]
+    [InlineData("GE_I", ">=I")]
+    [InlineData("GE_D", ">=D")]
+    [InlineData("GE_R", ">=R")]
+    [InlineData("LE_I", "<=I")]
+    [InlineData("LE_D", "<=D")]
+    [InlineData("LE_R", "<=R")]
     public void Special_Tokens_Map_To_Correct_Mnemonic(string token, string mnemonic)
     {
         var result = Reconstruct(Block(Stmt(token)));
         Assert.Contains(mnemonic, result);
+        // The internal name must not survive anywhere in the reconstruction.
+        Assert.DoesNotContain(token, result);
     }
 
     [Fact]
