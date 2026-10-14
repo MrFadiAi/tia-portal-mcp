@@ -133,6 +133,7 @@ internal static class Program
                 "update_subnet"       => UpdateSubnet(request),
                 "delete_subnet"       => DeleteSubnet(request),
                 "get_tia_version"     => GetTiaVersion(),
+                "scan_project"        => ScanProject(request),
                 _                     => Failure($"Unsupported worker method '{request.Method}'.")
             };
 
@@ -2545,6 +2546,39 @@ internal static class Program
             return Failure(ex.Message);
         }
         catch (System.IO.IOException ex)
+        {
+            return Failure(ex.Message);
+        }
+    }
+
+    // Lightweight scan (see ProjectScanReader): names + pairing + counts without the
+    // deep per-block tree walk that made cold projects time out. Read-only session.
+    private static WorkerResponse ScanProject(WorkerRequest request)
+    {
+        try
+        {
+            using var session = new WorkerTiaPortalSession(tiaVersion: request.TiaVersion);
+
+            session.EnsureConnected();
+
+            if (session.Project is null)
+            {
+                return Failure("No project is open in this TIA Portal instance.");
+            }
+
+            Console.Error.WriteLine("[SCAN] Light scan: enumerating devices + counts (no per-block attribute reads)");
+            var payload = ProjectScanReader.Read(session.Project);
+            return new WorkerResponse { Success = true, Payload = payload };
+        }
+        catch (EngineeringException ex)
+        {
+            return Failure($"TIA Portal operation failed: {ex.Message}");
+        }
+        catch (NonRecoverableException ex)
+        {
+            return Failure($"TIA Portal was closed unexpectedly: {ex.Message}. Please restart TIA Portal and try again.");
+        }
+        catch (InvalidOperationException ex)
         {
             return Failure(ex.Message);
         }

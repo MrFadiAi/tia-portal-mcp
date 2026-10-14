@@ -274,6 +274,25 @@ public class OpennessWorkerClient
         }
     }
 
+    /// <summary>Lightweight project scan (names + pairing + counts; no per-block attribute
+    /// reads — see ProjectScanReader). Worker payload is a ScannedProject-shaped JSON
+    /// without Version/DisplayName (the tool adds those).</summary>
+    public async Task<string> ScanProjectAsync(int? tiaVersion = null, TimeSpan? timeout = null)
+    {
+        try
+        {
+            var response = await SendAsync(
+                new WorkerRequest { Method = "scan_project", TiaVersion = tiaVersion }, timeout).ConfigureAwait(false);
+            return response.Success
+                ? response.Payload ?? "{}"
+                : $"Error: {response.Error ?? "Failed to scan the project."}";
+        }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or TimeoutException or JsonException)
+        {
+            return $"Error: {ex.Message}";
+        }
+    }
+
     public async Task<string> BrowseProjectTreeAsync(
         string? projectPath,
         string? plcName = null,
