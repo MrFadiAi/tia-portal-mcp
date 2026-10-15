@@ -962,6 +962,39 @@ public class OpennessWorkerClient
             tiaVersion);
     }
 
+    /// <summary>One PLC download (or readiness preview when confirm=false) via the worker's
+    /// download_plc. A download stops/starts the CPU and transfers software — sized for the
+    /// worker's 5-minute default timeout per PLC.</summary>
+    public Task<string> DownloadPlcAsync(
+        string? plcName,
+        bool confirm,
+        string? projectPath,
+        int? tiaVersion = null,
+        bool? keepActualValues = null,
+        bool? startAfterDownload = null,
+        bool? stopBeforeDownload = null,
+        bool? consistentBlocksOnly = null,
+        bool? abortActiveTests = null,
+        string? password = null)
+    {
+        return SendBoundProjectRequestAsync(
+            "download_plc",
+            projectPath,
+            request =>
+            {
+                request.PlcName = plcName;
+                request.Confirm = confirm;
+                request.KeepActualValues = keepActualValues;
+                request.StartAfterDownload = startAfterDownload;
+                request.StopBeforeDownload = stopBeforeDownload;
+                request.ConsistentBlocksOnly = consistentBlocksOnly;
+                request.AbortActiveTests = abortActiveTests;
+                request.Password = password;
+            },
+            "{}",
+            tiaVersion);
+    }
+
     /// <summary>
     /// Block-folder lifecycle. <paramref name="confirm"/> false = preview (existence check /
     /// delete blast-radius counts); true = execute. Confirm is forwarded to the worker.

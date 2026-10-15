@@ -1,0 +1,456 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Linq;
+using System.Reflection;
+using Siemens.Engineering;
+using Siemens.Engineering.Download;
+using Siemens.Engineering.SW;
+using TiaMcpServer.Contracts;
+
+namespace TiaMcpServer.OpennessWorker.Openness;
+
+/// <summary>
+/// PLC download via the Openness <see cref="DownloadProvider"/> (verified present on the
+/// real V16/V18 PublicAPI DLLs and the V21 split DLLs). confirm=false is a READ-ONLY
+/// readiness preview (provider + connection config + block consistency + PG/PC routes);
+/// confirm=true performs the download, answering TIA's pre/post prompts from
+/// <see cref="DownloadPromptPolicy"/> (each answered prompt is logged into the result).
+/// The Download(IConfiguration, pre, post, options) call is invoked via reflection because
+/// its parameter types are not on every worker's compile-time reference. Route selection
+/// (Modes → PcInterfaces → TargetInterfaces, ranked by /24 subnet proximity to the CPU)
+/// and the prompt-answer table are adapted from the MIT-licensed
+/// TIA_Portal_Openness_MCP (bulaofen0036-coder) Portal.Download.cs.
+/// </summary>
+public static class PlcDownloadService
+{
+    public static PlcDownloadResultInfo Preview(Project project, string? plcName)
+        => Run(project, plcName, confirm: false, options: new DownloadPromptOptions(), password: null);
+
+    public static PlcDownloadResultInfo Download(Project project, string? plcName, bool confirm, DownloadPromptOptions options, string? password)
+        => Run(project, plcName, confirm, options, password);
+
+    private static PlcDownloadResultInfo Run(
+        Project project, string? plcName, bool confirm, DownloadPromptOptions options, string? password)
+    {
+        var plcSoftware = PlcSoftwareLocator.Find(project, plcName);
+        var result = new PlcDownloadResultInfo
+        {
+            PlcName = plcSoftware.Name,
+            Mode = confirm ? "apply" : "preview",
+        };
+
+        Console.Error.WriteLine($"[DOWNLOAD] '{result.PlcName}': resolving DownloadProvider...");
+        var provider = ResolveProvider(plcSoftware, project);
+        Console.Error.WriteLine($"[DOWNLOAD] '{result.PlcName}': provider={(provider is not null ? "found" : "NOT available")}");
+        result.HasDownloadProvider = provider is not null;
+        if (provider is null)
+        {
+            result.Ok = false;
+            result.Message = "DownloadProvider service not available for this PLC. Ensure the hardware configuration has network settings.";
+            return result;
+        }
+
+        object? configuration = null;
+        try { configuration = provider!.Configuration; } catch (EngineeringException ex) { result.Message = ex.Message; }
+        result.HasConfiguration = configuration is not null;
+        if (configuration is null)
+        {
+            result.Ok = false;
+            result.Message = "No connection configuration found. Configure the PLC's PROFINET/IP address in the hardware configuration first.";
+            return result;
+        }
+
+        // Consistency gate: downloading an inconsistent program asks questions best answered
+        // by compiling first — surface the stale blocks instead (names, from the roster).
+        Console.Error.WriteLine($"[DOWNLOAD] '{result.PlcName}': checking consistency...");
+        var stale = StaleBlockNames(plcSoftware);
+        Console.Error.WriteLine($"[DOWNLOAD] '{result.PlcName}': {stale.Count} stale block(s)/type(s)");
+        result.IsConsistent = stale.Count == 0;
+        if (stale.Count > 0)
+        {
+            result.StaleBlocks = stale;
+        }
+
+        // Read-only route list (best-first) — a multi-NIC PC can be diagnosed before any CPU is touched.
+        var routes = EnumerateRoutes(configuration);
+        result.Routes = routes
+            .OrderByDescending(r => r.Score)
+            .Select(r => r.Describe())
+            .ToList();
+
+        if (!confirm)
+        {
+            result.Ok = result.HasDownloadProvider && result.HasConfiguration && result.IsConsistent;
+            var issues = new List<string>();
+            if (!result.IsConsistent)
+            {
+                issues.Add($"{stale.Count} block(s)/type(s) not compiled: {string.Join(", ", stale.Take(10))}"
+                           + (stale.Count > 10 ? ", …" : "") + " — run compile_check first");
+            }
+            if (routes.Count == 0)
+            {
+                issues.Add("no PG/PC route enumerated for this configuration");
+            }
+            result.Message = issues.Count == 0
+                ? $"PLC '{result.PlcName}' ready for download ({routes.Count} route(s))."
+                : $"PLC '{result.PlcName}' has {issues.Count} readiness issue(s): {string.Join("; ", issues)}";
+            return result;
+        }
+
+        if (!result.IsConsistent && options.ConsistentBlocksOnly)
+        {
+            result.Ok = false;
+            result.Message = $"{stale.Count} block(s)/type(s) are not compiled — download refused (consistentBlocksOnly). Compile first via compile_check.";
+            return result;
+        }
+
+        // ---- apply ----
+        try
+        {
+            var prompts = new List<PlcDownloadPromptInfo>();
+            DownloadConfigurationDelegate pre = config => AnswerPrompt(config, options, "pre", prompts);
+            DownloadConfigurationDelegate post = config => AnswerPrompt(config, options, "post", prompts);
+            result.Prompts = prompts;
+
+            var route = SelectRoute(configuration);
+            result.Route = route?.Describe() ?? "(no route selected — raw connection configuration)";
+
+            var downloadMethod = provider!.GetType()
+                .GetMethods(BindingFlags.Public | BindingFlags.Instance)
+                .FirstOrDefault(m => m.Name == "Download"
+                    && m.GetParameters().Length == 4
+                    && m.GetParameters()[1].ParameterType.Name == "DownloadConfigurationDelegate");
+            if (downloadMethod is null)
+            {
+                result.Ok = false;
+                result.Message = "Download(IConfiguration,…) method not found on DownloadProvider — TIA Portal version mismatch?";
+                return result;
+            }
+
+            var downloadConfig = route?.Target ?? configuration!;
+            var rawResult = downloadMethod.Invoke(provider, new[] { downloadConfig, pre, post, DownloadOptions.Software });
+            if (rawResult is not DownloadResult downloadResult)
+            {
+                result.Ok = false;
+                result.Message = "Download returned an unexpected result type.";
+                return result;
+            }
+
+            result.Ok = downloadResult.State is DownloadResultState.Success
+                        or DownloadResultState.Information
+                        or DownloadResultState.Warning;
+            result.State = downloadResult.State.ToString();
+            result.ErrorCount = downloadResult.ErrorCount;
+            result.WarningCount = downloadResult.WarningCount;
+            result.Errors = CollectMessages(downloadResult.Messages, "Error");
+            result.Warnings = CollectMessages(downloadResult.Messages, "Warning");
+            result.Message = $"Download {downloadResult.State}: {downloadResult.ErrorCount} error(s), {downloadResult.WarningCount} warning(s). Route: {result.Route}";
+            return result;
+        }
+        catch (TargetInvocationException ex) when (ex.InnerException is not null)
+        {
+            result.Ok = false;
+            result.Message = "Download failed: " + ex.InnerException.Message;
+            return result;
+        }
+        catch (Exception ex)
+        {
+            result.Ok = false;
+            result.Message = "Download failed: " + ex.Message;
+            return result;
+        }
+    }
+
+    private static DownloadProvider? ResolveProvider(PlcSoftware plcSoftware, Project project)
+    {
+        var direct = TryGetService<DownloadProvider>(plcSoftware);
+        if (direct is not null) return direct;
+
+        // Some hardware variants (notably S7-1200 CPUs in nested device groups — exactly the
+        // carousel CPUs in this plant) expose the Online/Download providers ONLY on the CPU
+        // DeviceItem, never on the PlcSoftware. Walk the owning DeviceItem chain upward.
+        foreach (var (device, _) in PlcSoftwareFinder.Enumerate(project))
+        {
+            var item = FindOwningDeviceItem(device.DeviceItems, plcSoftware);
+            while (item is not null)
+            {
+                var service = TryGetService<DownloadProvider>(item);
+                if (service is not null) return service;
+                item = item.Parent as Siemens.Engineering.HW.DeviceItem;
+            }
+        }
+
+        return null;
+    }
+
+    private static T? TryGetService<T>(Siemens.Engineering.IEngineeringServiceProvider provider)
+        where T : class, Siemens.Engineering.IEngineeringService
+    {
+        try { return provider.GetService<T>(); }
+        catch (EngineeringException) { return null; }
+    }
+
+    private static Siemens.Engineering.HW.DeviceItem? FindOwningDeviceItem(
+        Siemens.Engineering.HW.DeviceItemComposition items, PlcSoftware plcSoftware)
+    {
+        foreach (var item in items)
+        {
+            try
+            {
+                var container = item.GetService<Siemens.Engineering.HW.Features.SoftwareContainer>();
+                if (container?.Software == plcSoftware)
+                {
+                    return item;
+                }
+            }
+            catch (EngineeringException) { /* not a software item */ }
+
+            var child = FindOwningDeviceItem(item.DeviceItems, plcSoftware);
+            if (child is not null) return child;
+        }
+        return null;
+    }
+
+    private static List<string> StaleBlockNames(PlcSoftware plcSoftware)
+    {
+        var stale = new List<string>();
+        WalkStaleBlocks(plcSoftware.BlockGroup, stale);
+        WalkStaleTypes(plcSoftware.TypeGroup, stale);
+        return stale;
+    }
+
+    private static void WalkStaleBlocks(Siemens.Engineering.SW.Blocks.PlcBlockGroup group, List<string> stale)
+    {
+        foreach (var block in group.Blocks)
+        {
+            try
+            {
+                if (!block.IsConsistent) stale.Add(block.Name);
+            }
+            catch (EngineeringException) { stale.Add(block.Name + " (unreadable)"); }
+        }
+        foreach (var child in group.Groups)
+        {
+            WalkStaleBlocks(child, stale);
+        }
+    }
+
+    private static void WalkStaleTypes(Siemens.Engineering.SW.Types.PlcTypeGroup group, List<string> stale)
+    {
+        foreach (var type in group.Types)
+        {
+            try
+            {
+                if (!type.IsConsistent) stale.Add(type.Name + " (type)");
+            }
+            catch (EngineeringException) { stale.Add(type.Name + " (type, unreadable)"); }
+        }
+        foreach (var child in group.Groups)
+        {
+            WalkStaleTypes(child, stale);
+        }
+    }
+
+    // ---- prompt answering ---------------------------------------------------------------
+
+    private static void AnswerPrompt(object config, DownloadPromptOptions options, string phase, List<PlcDownloadPromptInfo> log)
+    {
+        var typeName = config.GetType().Name;
+        var decision = DownloadPromptPolicy.Decide(typeName, options);
+        bool applied = false;
+        if (decision.Selection != null)
+        {
+            applied = SetSelection(config, decision.Selection);
+        }
+        else if (decision.Checked != null)
+        {
+            applied = SetChecked(config, decision.Checked.Value);
+        }
+
+        string message = "";
+        try { message = config.GetType().GetProperty("Message")?.GetValue(config) as string ?? ""; }
+        catch { /* informational prompts may not carry one */ }
+
+        lock (log)
+        {
+            log.Add(new PlcDownloadPromptInfo
+            {
+                Phase = phase,
+                Type = typeName,
+                Message = message,
+                Answer = decision.Selection ?? (decision.Checked.HasValue ? (decision.Checked.Value ? "Checked" : "Unchecked") : "(unanswered)"),
+                Applied = applied,
+                Why = decision.Why,
+            });
+        }
+    }
+
+    private static bool SetSelection(object config, string selectionName)
+    {
+        try
+        {
+            var prop = config.GetType().GetProperty("CurrentSelection");
+            if (prop?.PropertyType.IsEnum != true) return false;
+            if (!Enum.GetNames(prop.PropertyType).Any(n => string.Equals(n, selectionName, StringComparison.OrdinalIgnoreCase)))
+            {
+                return false;
+            }
+            prop.SetValue(config, Enum.Parse(prop.PropertyType, selectionName, ignoreCase: true));
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool SetChecked(object config, bool value)
+    {
+        try
+        {
+            var prop = config.GetType().GetProperty("Checked");
+            if (prop is null) return false;
+            prop.SetValue(config, value);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static List<string> CollectMessages(IEnumerable? messages, string severity)
+    {
+        var collected = new List<string>();
+        Collect(messages, severity, collected);
+        return collected;
+    }
+
+    private static void Collect(IEnumerable? messages, string severity, List<string> into)
+    {
+        if (messages is null) return;
+        foreach (var obj in messages)
+        {
+            if (obj is null) continue;
+            try
+            {
+                var text = obj.GetType().GetProperty("Message")?.GetValue(obj) as string ?? string.Empty;
+                var stateName = obj.GetType().GetProperty("State")?.GetValue(obj)?.ToString() ?? string.Empty;
+                if (stateName == severity && !string.IsNullOrWhiteSpace(text))
+                {
+                    into.Add(text);
+                }
+                if (obj.GetType().GetProperty("Messages")?.GetValue(obj) is IEnumerable nested)
+                {
+                    Collect(nested, severity, into);
+                }
+            }
+            catch { /* best effort */ }
+        }
+    }
+
+    // ---- PG/PC route selection (reflection over Modes -> PcInterfaces -> TargetInterfaces) ----
+
+    private sealed class DownloadRoute
+    {
+        public object Target = null!;
+        public string ModeName = string.Empty;
+        public string PcInterfaceName = string.Empty;
+        public List<string> PcAddresses = new();
+        public string TargetName = string.Empty;
+        public List<string> TargetAddresses = new();
+        public int Score;
+
+        public string Describe() =>
+            $"{ModeName} / {PcInterfaceName}"
+            + (PcAddresses.Count > 0 ? $" [{string.Join(", ", PcAddresses)}]" : " [no IP]")
+            + $" -> {TargetName}"
+            + (TargetAddresses.Count > 0 ? $" [{string.Join(", ", TargetAddresses)}]" : string.Empty);
+    }
+
+    private static List<DownloadRoute> EnumerateRoutes(object connectionConfiguration)
+    {
+        var routes = new List<DownloadRoute>();
+        foreach (var mode in EnumerateProperty(connectionConfiguration, "Modes"))
+        {
+            foreach (var pcInterface in EnumerateProperty(mode, "PcInterfaces"))
+            {
+                foreach (var target in EnumerateProperty(pcInterface, "TargetInterfaces"))
+                {
+                    if (target is null) continue;
+                    var route = new DownloadRoute
+                    {
+                        Target = target,
+                        ModeName = ReadString(mode, "Name"),
+                        PcInterfaceName = ReadString(pcInterface, "Name"),
+                        PcAddresses = ReadAddresses(pcInterface),
+                        TargetName = ReadString(target, "Name"),
+                        TargetAddresses = ReadAddresses(target),
+                    };
+                    route.Score = DownloadRouteScoring.ScoreRoute(route.PcAddresses, route.TargetAddresses);
+                    routes.Add(route);
+                }
+            }
+        }
+        return routes;
+    }
+
+    private static DownloadRoute? SelectRoute(object connectionConfiguration)
+    {
+        var ranked = EnumerateRoutes(connectionConfiguration)
+            .OrderByDescending(r => r.Score) // stable: TIA's enumeration order breaks ties
+            .ToList();
+        if (ranked.Count == 0) return null;
+
+        var applyMethod = connectionConfiguration.GetType()
+            .GetMethods(BindingFlags.Public | BindingFlags.Instance)
+            .FirstOrDefault(m => m.Name == "ApplyConfiguration"
+                && m.GetParameters().Length == 1
+                && m.GetParameters()[0].ParameterType.Name == "ConfigurationTargetInterface");
+
+        foreach (var route in ranked)
+        {
+            try
+            {
+                if (applyMethod?.Invoke(connectionConfiguration, new[] { route.Target }) is bool ok && ok)
+                {
+                    return route;
+                }
+            }
+            catch { /* try next */ }
+        }
+        return ranked[0];
+    }
+
+    private static List<object?> EnumerateProperty(object? owner, string propertyName)
+    {
+        var items = new List<object?>();
+        try
+        {
+            if (owner?.GetType().GetProperty(propertyName)?.GetValue(owner) is IEnumerable enumerable)
+            {
+                foreach (var item in enumerable) items.Add(item);
+            }
+        }
+        catch { /* best effort */ }
+        return items;
+    }
+
+    private static string ReadString(object? owner, string propertyName)
+    {
+        try { return owner?.GetType().GetProperty(propertyName)?.GetValue(owner)?.ToString() ?? string.Empty; }
+        catch { return string.Empty; }
+    }
+
+    private static List<string> ReadAddresses(object? owner)
+    {
+        var addresses = new List<string>();
+        foreach (var address in EnumerateProperty(owner, "Addresses"))
+        {
+            var value = ReadString(address, "Address");
+            if (!string.IsNullOrWhiteSpace(value)) addresses.Add(value);
+        }
+        return addresses;
+    }
+}

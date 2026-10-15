@@ -1,0 +1,48 @@
+using System.Collections.Generic;
+
+namespace TiaMcpServer.Contracts;
+
+/// <summary>Result of ONE PLC's download (or readiness preview) — the per-item shape of
+/// the batch download_plcs result.</summary>
+public class PlcDownloadResultInfo
+{
+    public string PlcName { get; set; } = string.Empty;
+
+    /// <summary>preview = readiness only (no CPU touched); apply = download performed.</summary>
+    public string Mode { get; set; } = "preview";
+
+    public bool Ok { get; set; }
+    public string Message { get; set; } = string.Empty;
+
+    public bool HasDownloadProvider { get; set; }
+    public bool HasConfiguration { get; set; }
+    public bool IsConsistent { get; set; }
+
+    /// <summary>Blocks/types not compiled (blocks a consistentBlocksOnly download).</summary>
+    public List<string> StaleBlocks { get; set; } = new();
+
+    /// <summary>PG/PC routes, best-first (preview diagnostics).</summary>
+    public List<string> Routes { get; set; } = new();
+
+    /// <summary>The route the download actually used.</summary>
+    public string? Route { get; set; }
+
+    public string? State { get; set; }
+    public int ErrorCount { get; set; }
+    public int WarningCount { get; set; }
+    public List<string> Errors { get; set; } = new();
+    public List<string> Warnings { get; set; } = new();
+
+    /// <summary>Every prompt TIA asked and how it was answered (apply mode).</summary>
+    public List<PlcDownloadPromptInfo> Prompts { get; set; } = new();
+}
+
+public class PlcDownloadPromptInfo
+{
+    public string Phase { get; set; } = string.Empty;
+    public string Type { get; set; } = string.Empty;
+    public string Message { get; set; } = string.Empty;
+    public string Answer { get; set; } = string.Empty;
+    public bool Applied { get; set; }
+    public string Why { get; set; } = string.Empty;
+}

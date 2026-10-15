@@ -45,6 +45,15 @@ public class WorkerRequest
     /// addition and hash the note instead of the block.</summary>
     public bool ForceRefresh { get; set; }
 
+    /// <summary>download_plc prompt options (defaults mirror the TIA download dialog:
+    /// keep actual values, stop before, start after, consistent blocks only; active
+    /// tests are NOT cancelled unless explicitly requested).</summary>
+    public bool? KeepActualValues { get; set; }
+    public bool? StartAfterDownload { get; set; }
+    public bool? StopBeforeDownload { get; set; }
+    public bool? ConsistentBlocksOnly { get; set; }
+    public bool? AbortActiveTests { get; set; }
+
     /// <summary>get_block_content: DIAGNOSTIC — return the raw tokenized Openness export XML
     /// BEFORE source reconstruction (BlockSourceReconstructor). Used to inspect WHY reconstruction
     /// drops content (e.g. a parameterized STL CALL exporting its parameter pins). Bypasses the

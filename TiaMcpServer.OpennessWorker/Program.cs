@@ -125,6 +125,7 @@ internal static class Program
                 "import_hmi_screen"   => ImportHmiScreen(request),
                 "start_plc"           => StartPlc(request),
                 "stop_plc"            => StopPlc(request),
+                "download_plc"        => DownloadPlc(request),
                 "create_block_group"  => CreateBlockGroup(request),
                 "delete_block_group"  => DeleteBlockGroup(request),
                 "get_type_content"    => GetTypeContent(request),
@@ -2231,6 +2232,60 @@ internal static class Program
     // PLC run-state control (runtime-mutating, NOT a project-structure change — no cache
     // invalidation needed). Without request.Confirm the handler is a dry run that reads the
     // current operating state and reports what WOULD happen; with Confirm the transition runs.
+    // download_plc: confirm=false = read-only readiness preview; confirm=true performs the
+    // download (TIA's pre/post prompts answered from the request options, each logged).
+    private static WorkerResponse DownloadPlc(WorkerRequest request)
+    {
+        try
+        {
+            using var session = new WorkerTiaPortalSession(allowTiaConfirmations: request.Confirm, tiaVersion: request.TiaVersion);
+            session.EnsureConnected();
+
+            if (!string.IsNullOrEmpty(request.ProjectPath))
+            {
+                session.OpenProject(request.ProjectPath);
+            }
+
+            if (session.Project is null)
+            {
+                return Failure("No project is open. Provide a projectPath argument or open a project in TIA Portal.");
+            }
+
+            var options = new TiaMcpServer.OpennessWorker.Openness.DownloadPromptOptions
+            {
+                KeepActualValues = request.KeepActualValues ?? true,
+                StartAfterDownload = request.StartAfterDownload ?? true,
+                StopBeforeDownload = request.StopBeforeDownload ?? true,
+                ConsistentBlocksOnly = request.ConsistentBlocksOnly ?? true,
+                AbortActiveTests = request.AbortActiveTests ?? false,
+            };
+
+            var result = TiaMcpServer.OpennessWorker.Openness.PlcDownloadService.Download(
+                session.Project, request.PlcName, request.Confirm, options, request.Password);
+            return new WorkerResponse
+            {
+                Success = true,
+                Payload = JsonSerializer.Serialize(result, JsonOptions)
+            };
+        }
+        catch (EngineeringException ex)
+        {
+            return Failure($"TIA Portal operation failed: {ex.Message}");
+        }
+        catch (NonRecoverableException ex)
+        {
+            return Failure($"TIA Portal was closed unexpectedly: {ex.Message}. Please restart TIA Portal and try again.");
+        }
+        catch (InvalidOperationException ex)
+        {
+            return Failure(ex.Message);
+        }
+        catch (System.IO.IOException ex)
+        {
+            return Failure(ex.Message);
+        }
+    }
+
     private static WorkerResponse StartPlc(WorkerRequest request)
         => PlcRunState(request, (project, confirm) => PlcOnlineService.Start(project, request.PlcName, confirm));
 
