@@ -90,6 +90,13 @@ public static class PlcDownloadService
         {
             result.Ok = result.HasDownloadProvider && result.HasConfiguration && result.IsConsistent;
             var issues = new List<string>();
+            if (!string.IsNullOrWhiteSpace(pgPcInterface)
+                && routes.Count > 0
+                && routes.All(r => r.PcInterfaceName.IndexOf(pgPcInterface!, StringComparison.OrdinalIgnoreCase) < 0))
+            {
+                var available = string.Join(" | ", routes.Select(r => r.PcInterfaceName).Distinct());
+                issues.Add($"no PG/PC interface matches '{pgPcInterface}' (available: {available})");
+            }
             if (!result.IsConsistent)
             {
                 issues.Add($"{stale.Count} block(s)/type(s) not compiled: {string.Join(", ", stale.Take(10))}"
@@ -99,8 +106,13 @@ public static class PlcDownloadService
             {
                 issues.Add("no PG/PC route enumerated for this configuration");
             }
+
+            // Planned route (the SAME filter+ranking apply mode uses, but NOT applied) so the
+            // user can verify adapter AND target before anything reaches a CPU.
+            result.Route = routes.Count == 0 ? null : "(planned) " + PlanRoute(routes, pgPcInterface)!.Describe();
+
             result.Message = issues.Count == 0
-                ? $"PLC '{result.PlcName}' ready for download ({routes.Count} route(s))."
+                ? $"PLC '{result.PlcName}' ready for download ({routes.Count} route(s)). Route: {result.Route}"
                 : $"PLC '{result.PlcName}' has {issues.Count} readiness issue(s): {string.Join("; ", issues)}";
             return result;
         }
@@ -164,16 +176,36 @@ public static class PlcDownloadService
         catch (TargetInvocationException ex) when (ex.InnerException is not null)
         {
             result.Ok = false;
-            result.Message = "Download failed: " + ex.InnerException.Message;
+            result.Message = "Download failed: " + FullMessage(ex.InnerException) + RouteSuffix(result);
             return result;
         }
         catch (Exception ex)
         {
             result.Ok = false;
-            result.Message = "Download failed: " + ex.Message;
+            result.Message = "Download failed: " + FullMessage(ex) + RouteSuffix(result);
             return result;
         }
     }
+
+    /// <summary>EngineeringException messages carry the real reason after the generic
+    /// "'Download' of type ..." prefix, often after a blank line — return the message whole,
+    /// with nested exception texts appended, so nothing hides behind UI truncation.</summary>
+    private static string FullMessage(Exception ex)
+    {
+        var text = ex.Message;
+        var inner = ex.InnerException;
+        var depth = 0;
+        while (inner is not null && depth < 3)
+        {
+            text += " | " + inner.Message;
+            inner = inner.InnerException;
+            depth++;
+        }
+        return text;
+    }
+
+    private static string RouteSuffix(PlcDownloadResultInfo result)
+        => string.IsNullOrEmpty(result.Route) ? "" : $" [route: {result.Route}]";
 
     private static DownloadProvider? ResolveProvider(PlcSoftware plcSoftware, Siemens.Engineering.HW.Device device)
     {
@@ -393,29 +425,46 @@ public static class PlcDownloadService
         return routes;
     }
 
-    private static DownloadRoute? SelectRoute(object connectionConfiguration, string? pgPcInterface, out string? error)
+    /// <summary>Filter by interface then rank — the choice BOTH preview (planned route) and
+    /// apply use, so what the user verified is what the download does.</summary>
+    private static List<DownloadRoute> FilterAndRank(List<DownloadRoute> candidates, string? pgPcInterface)
     {
-        error = null;
-        var candidates = EnumerateRoutes(connectionConfiguration);
         if (!string.IsNullOrWhiteSpace(pgPcInterface))
         {
             // The plant is often reachable ONLY via one adapter (e.g. a TAP/VPN adapter whose
             // subnet shares nothing with the PLC subnet — automatic ranking cannot know).
-            var filtered = candidates
+            candidates = candidates
                 .Where(r => r.PcInterfaceName.IndexOf(pgPcInterface!, StringComparison.OrdinalIgnoreCase) >= 0)
                 .ToList();
-            if (filtered.Count == 0)
+        }
+
+        return candidates
+            .OrderByDescending(r => r.Score) // stable: TIA's enumeration order breaks ties
+            .ToList();
+    }
+
+    private static DownloadRoute? PlanRoute(List<DownloadRoute> routes, string? pgPcInterface)
+    {
+        var ranked = FilterAndRank(routes, pgPcInterface);
+        return ranked.Count == 0 ? null : ranked[0];
+    }
+
+    private static DownloadRoute? SelectRoute(object connectionConfiguration, string? pgPcInterface, out string? error)
+    {
+        error = null;
+        var candidates = EnumerateRoutes(connectionConfiguration);
+        if (!string.IsNullOrWhiteSpace(pgPcInterface) && candidates.Count > 0)
+        {
+            var anyMatch = candidates.Any(r => r.PcInterfaceName.IndexOf(pgPcInterface!, StringComparison.OrdinalIgnoreCase) >= 0);
+            if (!anyMatch)
             {
                 var available = string.Join(" | ", candidates.Select(r => r.PcInterfaceName).Distinct());
                 error = $"No PG/PC interface matches '{pgPcInterface}'. Available: {available}";
                 return null;
             }
-            candidates = filtered;
         }
 
-        var ranked = candidates
-            .OrderByDescending(r => r.Score) // stable: TIA's enumeration order breaks ties
-            .ToList();
+        var ranked = FilterAndRank(candidates, pgPcInterface);
         if (ranked.Count == 0) return null;
 
         var applyMethod = connectionConfiguration.GetType()
