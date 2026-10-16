@@ -41,6 +41,10 @@ public class PlcDownloadResultInfo
 
     /// <summary>Every prompt TIA asked and how it was answered (apply mode).</summary>
     public List<PlcDownloadPromptInfo> Prompts { get; set; } = new();
+
+    /// <summary>Password-handler state for apply mode: attached / no password provided /
+    /// attach failed: … — names the broken link when a password prompt goes unhandled.</summary>
+    public string? PasswordHandler { get; set; }
 }
 
 public class PlcDownloadPromptInfo

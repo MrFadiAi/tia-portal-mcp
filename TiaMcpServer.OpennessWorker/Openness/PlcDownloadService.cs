@@ -130,7 +130,8 @@ public static class PlcDownloadService
             // CPUs with an access password ask for it during the download (the unhandled
             // 'ModuleWriteAccessPassword' configuration). Subscribe the legitimation handler
             // BEFORE Download() so the password is already available when TIA asks.
-            using var passwordScope = AttachPasswordHandler(configuration, password);
+            using var passwordScope = AttachPasswordHandler(configuration, password, out var handlerStatus);
+            result.PasswordHandler = handlerStatus;
             var prompts = new List<PlcDownloadPromptInfo>();
             DownloadConfigurationDelegate pre = config => AnswerPrompt(config, options, password, "pre", prompts);
             DownloadConfigurationDelegate post = config => AnswerPrompt(config, options, password, "post", prompts);
@@ -180,13 +181,13 @@ public static class PlcDownloadService
         catch (TargetInvocationException ex) when (ex.InnerException is not null)
         {
             result.Ok = false;
-            result.Message = "Download failed: " + FullMessage(ex.InnerException) + RouteSuffix(result) + PasswordHint(result);
+            result.Message = "Download failed: " + FullMessage(ex.InnerException) + RouteSuffix(result) + HandlerSuffix(result) + PasswordHint(result);
             return result;
         }
         catch (Exception ex)
         {
             result.Ok = false;
-            result.Message = "Download failed: " + FullMessage(ex) + RouteSuffix(result) + PasswordHint(result);
+            result.Message = "Download failed: " + FullMessage(ex) + RouteSuffix(result) + HandlerSuffix(result) + PasswordHint(result);
             return result;
         }
     }
@@ -218,6 +219,11 @@ public static class PlcDownloadService
 
     private static string RouteSuffix(PlcDownloadResultInfo result)
         => string.IsNullOrEmpty(result.Route) ? "" : $" [route: {result.Route}]";
+
+    private static string HandlerSuffix(PlcDownloadResultInfo result)
+        => string.IsNullOrEmpty(result.PasswordHandler) || result.PasswordHandler == "attached"
+            ? ""
+            : $" [password handler: {result.PasswordHandler}]";
 
     private static DownloadProvider? ResolveProvider(PlcSoftware plcSoftware, Siemens.Engineering.HW.Device device)
     {
@@ -356,12 +362,20 @@ public static class PlcDownloadService
     /// a CreateDelegate on a (sender, config) method silently mismatches and never attaches
     /// (the exact bug that kept failing live). V16's ConnectionConfiguration has no such
     /// event — a missing event is a clean no-op there.</summary>
-    private static IDisposable? AttachPasswordHandler(object configuration, string? password)
+    private static IDisposable? AttachPasswordHandler(object configuration, string? password, out string status)
     {
-        if (string.IsNullOrEmpty(password)) return null;
+        if (string.IsNullOrEmpty(password))
+        {
+            status = "no password provided";
+            return null;
+        }
 
         var evt = configuration.GetType().GetEvent("OnlineLegitimation");
-        if (evt is null || evt.EventHandlerType is null) return null;
+        if (evt is null || evt.EventHandlerType is null)
+        {
+            status = "no OnlineLegitimation event on the configuration type " + configuration.GetType().Name;
+            return null;
+        }
 
         try
         {
@@ -371,7 +385,11 @@ public static class PlcDownloadService
 
             var handleMethod = typeof(PlcDownloadService)
                 .GetMethod(nameof(HandleOnlineLegitimation), System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
-            if (handleMethod is null) return null;
+            if (handleMethod is null)
+            {
+                status = "internal: handler method not found";
+                return null;
+            }
 
             // (OnlineConfiguration cfg) => HandleOnlineLegitimation((object)cfg)
             var invoke = evt.EventHandlerType.GetMethod("Invoke")!;
@@ -386,13 +404,17 @@ public static class PlcDownloadService
 
             evt.AddEventHandler(configuration, handler);
             PasswordScope.Configure(secure);
+            Console.Error.WriteLine("[DOWNLOAD] OnlineLegitimation handler ATTACHED on " + configuration.GetType().Name);
+            status = "attached";
             return new HandlerScope(() =>
             {
                 try { evt.RemoveEventHandler(configuration, handler); } catch { /* disposing */ }
             });
         }
-        catch
+        catch (Exception ex)
         {
+            Console.Error.WriteLine($"[DOWNLOAD] OnlineLegitimation attach FAILED: {ex.Message}");
+            status = "attach failed: " + ex.Message;
             return null;
         }
     }
@@ -400,9 +422,14 @@ public static class PlcDownloadService
     private static void HandleOnlineLegitimation(object config)
     {
         var name = config.GetType().Name;
+        Console.Error.WriteLine($"[DOWNLOAD] OnlineLegitimation FIRED: {name}");
         if (name.IndexOf("Password", StringComparison.OrdinalIgnoreCase) < 0) return;
         var secure = PasswordScope.Current;
-        if (secure is null) return;
+        if (secure is null)
+        {
+            Console.Error.WriteLine("[DOWNLOAD] legitimation asked for a password but none is armed");
+            return;
+        }
 
         try
         {
@@ -412,8 +439,12 @@ public static class PlcDownloadService
                 .GetMethods()
                 .FirstOrDefault(m => m.Name == "SetPassword" && m.GetParameters().Length == 1)
                 ?.Invoke(config, new object[] { secure });
+            Console.Error.WriteLine($"[DOWNLOAD] legitimation: SetPassword applied on {name}");
         }
-        catch { /* TIA will re-prompt via the download delegate */ }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[DOWNLOAD] legitimation SetPassword failed: {ex.Message}");
+        }
     }
 
     private static class PasswordScope
