@@ -25,13 +25,13 @@ namespace TiaMcpServer.OpennessWorker.Openness;
 public static class PlcDownloadService
 {
     public static PlcDownloadResultInfo Preview(Project project, string? plcName)
-        => Run(project, plcName, confirm: false, options: new DownloadPromptOptions(), password: null, pgPcInterface: null);
+        => Run(project, plcName, confirm: false, options: new DownloadPromptOptions(), password: null, pgPcInterface: null, autoCompile: true);
 
-    public static PlcDownloadResultInfo Download(Project project, string? plcName, bool confirm, DownloadPromptOptions options, string? password, string? pgPcInterface = null)
-        => Run(project, plcName, confirm, options, password, pgPcInterface);
+    public static PlcDownloadResultInfo Download(Project project, string? plcName, bool confirm, DownloadPromptOptions options, string? password, string? pgPcInterface = null, bool autoCompile = true)
+        => Run(project, plcName, confirm, options, password, pgPcInterface, autoCompile);
 
     private static PlcDownloadResultInfo Run(
-        Project project, string? plcName, bool confirm, DownloadPromptOptions options, string? password, string? pgPcInterface)
+        Project project, string? plcName, bool confirm, DownloadPromptOptions options, string? password, string? pgPcInterface, bool autoCompile)
     {
         // Resolve the OWNING DEVICE with the software (S7-1200s expose the download
         // provider on their device items, so the device is needed for provider resolution).
@@ -64,14 +64,16 @@ public static class PlcDownloadService
         }
 
         // Consistency gate: downloading an inconsistent program asks questions best answered
-        // by compiling first — surface the stale blocks instead (names, from the roster).
+        // by compiling first — surface the stale blocks, keeping the OBJECTS so the apply
+        // path can auto-compile exactly them (block-scoped, seconds each).
         Console.Error.WriteLine($"[DOWNLOAD] '{result.PlcName}': checking consistency...");
-        var stale = StaleBlockNames(plcSoftware);
+        var stale = CollectStale(plcSoftware);
+        var staleNames = stale.Select(x => x.Name).ToList();
         Console.Error.WriteLine($"[DOWNLOAD] '{result.PlcName}': {stale.Count} stale block(s)/type(s)");
         result.IsConsistent = stale.Count == 0;
         if (stale.Count > 0)
         {
-            result.StaleBlocks = stale;
+            result.StaleBlocks = staleNames;
         }
 
         // Read-only route list (best-first) — a multi-NIC PC can be diagnosed before any CPU is touched.
@@ -99,8 +101,9 @@ public static class PlcDownloadService
             }
             if (!result.IsConsistent)
             {
-                issues.Add($"{stale.Count} block(s)/type(s) not compiled: {string.Join(", ", stale.Take(10))}"
-                           + (stale.Count > 10 ? ", …" : "") + " — run compile_check first");
+                issues.Add($"{staleNames.Count} block(s)/type(s) not compiled: {string.Join(", ", staleNames.Take(10))}"
+                           + (staleNames.Count > 10 ? ", …" : "")
+                           + (autoCompile ? " — will be auto-compiled before the download" : " — run compile_check first (autoCompile off)"));
             }
             if (routes.Count == 0)
             {
@@ -119,9 +122,37 @@ public static class PlcDownloadService
 
         if (!result.IsConsistent && options.ConsistentBlocksOnly)
         {
-            result.Ok = false;
-            result.Message = $"{stale.Count} block(s)/type(s) are not compiled — download refused (consistentBlocksOnly). Compile first via compile_check.";
-            return result;
+            if (!autoCompile)
+            {
+                result.Ok = false;
+                result.Message = $"{stale.Count} block(s)/type(s) are not compiled — download refused (autoCompile off). Compile first via compile_check.";
+                return result;
+            }
+
+            // Auto-compile exactly the stale objects — the TIA "compile changes" equivalent,
+            // block-scoped (seconds each). A failing compile aborts BEFORE any CPU is
+            // touched, with the compiler errors named.
+            var compiled = new List<string>();
+            foreach (var item in stale)
+            {
+                Console.Error.WriteLine($"[DOWNLOAD] '{result.PlcName}': auto-compiling {item.Name}...");
+                var compileResult = CompileChecker.CompileObject(item.Target);
+                if (compileResult.ErrorCount > 0)
+                {
+                    result.Ok = false;
+                    result.Message = "auto-compile failed, download NOT started: "
+                                    + ConsistencyText.CompileFailureMessage(item.Name, compileResult.ErrorCount, compileResult.WarningCount, CompileChecker.ErrorTexts(compileResult));
+                    result.CompiledBlocks = compiled;
+                    return result;
+                }
+                compiled.Add(item.Name);
+            }
+            result.CompiledBlocks = compiled;
+            result.IsConsistent = true;
+            if (compiled.Count > 0)
+            {
+                Console.Error.WriteLine($"[DOWNLOAD] '{result.PlcName}': auto-compiled {compiled.Count} item(s)");
+            }
         }
 
         // ---- apply ----
@@ -259,23 +290,29 @@ public static class PlcDownloadService
         catch (EngineeringException) { return null; }
     }
 
-    private static List<string> StaleBlockNames(PlcSoftware plcSoftware)
+    private sealed class StaleItem
     {
-        var stale = new List<string>();
+        public string Name = "";
+        public object Target = null!;
+    }
+
+    private static List<StaleItem> CollectStale(PlcSoftware plcSoftware)
+    {
+        var stale = new List<StaleItem>();
         WalkStaleBlocks(plcSoftware.BlockGroup, stale);
         WalkStaleTypes(plcSoftware.TypeGroup, stale);
         return stale;
     }
 
-    private static void WalkStaleBlocks(Siemens.Engineering.SW.Blocks.PlcBlockGroup group, List<string> stale)
+    private static void WalkStaleBlocks(Siemens.Engineering.SW.Blocks.PlcBlockGroup group, List<StaleItem> stale)
     {
         foreach (var block in group.Blocks)
         {
             try
             {
-                if (!block.IsConsistent) stale.Add(block.Name);
+                if (!block.IsConsistent) stale.Add(new StaleItem { Name = block.Name, Target = block });
             }
-            catch (EngineeringException) { stale.Add(block.Name + " (unreadable)"); }
+            catch (EngineeringException) { stale.Add(new StaleItem { Name = block.Name + " (unreadable)", Target = block }); }
         }
         foreach (var child in group.Groups)
         {
@@ -283,15 +320,15 @@ public static class PlcDownloadService
         }
     }
 
-    private static void WalkStaleTypes(Siemens.Engineering.SW.Types.PlcTypeGroup group, List<string> stale)
+    private static void WalkStaleTypes(Siemens.Engineering.SW.Types.PlcTypeGroup group, List<StaleItem> stale)
     {
         foreach (var type in group.Types)
         {
             try
             {
-                if (!type.IsConsistent) stale.Add(type.Name + " (type)");
+                if (!type.IsConsistent) stale.Add(new StaleItem { Name = type.Name + " (type)", Target = type });
             }
-            catch (EngineeringException) { stale.Add(type.Name + " (type, unreadable)"); }
+            catch (EngineeringException) { stale.Add(new StaleItem { Name = type.Name + " (type, unreadable)", Target = type }); }
         }
         foreach (var child in group.Groups)
         {

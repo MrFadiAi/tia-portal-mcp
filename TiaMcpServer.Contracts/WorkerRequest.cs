@@ -58,6 +58,10 @@ public class WorkerRequest
     /// e.g. "TAP-Windows Adapter V9". Null = automatic ranking.</summary>
     public string? PgPcInterface { get; set; }
 
+    /// <summary>download_plc: auto-compile stale blocks/types (block-scoped) before the
+    /// download instead of refusing. Default true.</summary>
+    public bool? AutoCompile { get; set; }
+
     /// <summary>get_block_content: DIAGNOSTIC — return the raw tokenized Openness export XML
     /// BEFORE source reconstruction (BlockSourceReconstructor). Used to inspect WHY reconstruction
     /// drops content (e.g. a parameterized STL CALL exporting its parameter pins). Bypasses the

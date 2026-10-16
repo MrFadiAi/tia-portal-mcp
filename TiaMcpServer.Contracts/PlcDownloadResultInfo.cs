@@ -21,6 +21,9 @@ public class PlcDownloadResultInfo
     /// <summary>Blocks/types not compiled (blocks a consistentBlocksOnly download).</summary>
     public List<string> StaleBlocks { get; set; } = new();
 
+    /// <summary>Items auto-compiled before the download (autoCompile on).</summary>
+    public List<string> CompiledBlocks { get; set; } = new();
+
     /// <summary>PG/PC routes, best-first (preview diagnostics).</summary>
     public List<string> Routes { get; set; } = new();
 
