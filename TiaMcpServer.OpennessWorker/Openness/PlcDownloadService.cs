@@ -305,22 +305,30 @@ public static class PlcDownloadService
     {
         var typeName = config.GetType().Name;
 
-        // Password prompts (ModuleWriteAccessPassword, …) are NOT Yes/No questions, and the
-        // download-delegate config carries nothing settable (probed: Parent/IsSecureCommunication/
-        // Message only) — the password is answered through the connection's OnlineLegitimation
-        // handler, armed before Download(). Here we only LOG the state so the failure hint can
-        // name the fix when no password was provided.
+        // Password prompts (ModuleWriteAccessPassword, …) are NOT Yes/No questions — the
+        // documented answer (Siemens Openness manual download example, and probed on the real
+        // V18 DLL): cast the config and call SetPassword(SecureString), declared PUBLIC on the
+        // PRIVATE base class DownloadPasswordConfiguration (a declaringType-filtered probe
+        // misses it — that misread is what kept this prompt 'unhandled'). The connection's
+        // OnlineLegitimation handler stays armed as belt-and-braces.
         if (typeName.IndexOf("Password", StringComparison.OrdinalIgnoreCase) >= 0)
         {
             var entry = new PlcDownloadPromptInfo
             {
                 Phase = phase,
                 Type = typeName,
-                Answer = string.IsNullOrEmpty(password) ? "(unanswered — no password set)" : "(answered via Online legitimation)",
             };
-            entry.Why = string.IsNullOrEmpty(password)
-                ? "the CPU requires an access password — fill the Password field and retry"
-                : "password armed on the connection's OnlineLegitimation handler";
+            if (string.IsNullOrEmpty(password))
+            {
+                entry.Answer = "(unanswered — no password set)";
+                entry.Why = "the CPU requires an access password — fill the Password field and retry";
+            }
+            else
+            {
+                entry.Applied = TrySetPassword(config, password!);
+                entry.Answer = entry.Applied ? "(password set)" : "(SetPassword not found — FAILED)";
+                entry.Why = "SetPassword(SecureString) on the config (manual's cast pattern)";
+            }
             lock (log) log.Add(entry);
             return;
         }
@@ -352,6 +360,47 @@ public static class PlcDownloadService
                 Why = decision.Why,
             });
         }
+    }
+
+    /// <summary>Set the password on a download configuration: SetPassword(SecureString) —
+    /// declared public on the PRIVATE base DownloadPasswordConfiguration, so GetMethods()
+    /// (which includes inherited public methods) finds it while a declaringType-filtered
+    /// probe does not. Falls back to a settable Password property.</summary>
+    private static bool TrySetPassword(object config, string password)
+    {
+        var secure = new System.Security.SecureString();
+        foreach (var c in password) secure.AppendChar(c);
+        secure.MakeReadOnly();
+
+        try
+        {
+            var method = config.GetType()
+                .GetMethods()
+                .FirstOrDefault(m => m.Name == "SetPassword" && m.GetParameters().Length == 1);
+            if (method is not null)
+            {
+                var paramType = method.GetParameters()[0].ParameterType;
+                object arg = paramType == typeof(System.Security.SecureString)
+                    ? secure
+                    : (object)password;
+                method.Invoke(config, new[] { arg });
+                return true;
+            }
+
+            var prop = config.GetType().GetProperties().FirstOrDefault(p =>
+                p.Name.IndexOf("Password", StringComparison.OrdinalIgnoreCase) >= 0 && p.CanWrite);
+            if (prop is not null)
+            {
+                prop.SetValue(config, prop.PropertyType == typeof(System.Security.SecureString) ? secure : password);
+                return true;
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[DOWNLOAD] TrySetPassword failed: {ex.Message}");
+            return false;
+        }
+        return false;
     }
 
     /// <summary>Answer the connection's OnlineLegitimation prompts with the CPU password —
