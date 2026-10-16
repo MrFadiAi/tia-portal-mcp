@@ -33,7 +33,9 @@ public static class PlcDownloadService
     private static PlcDownloadResultInfo Run(
         Project project, string? plcName, bool confirm, DownloadPromptOptions options, string? password)
     {
-        var plcSoftware = PlcSoftwareLocator.Find(project, plcName);
+        // Resolve the OWNING DEVICE with the software (S7-1200s expose the download
+        // provider on their device items, so the device is needed for provider resolution).
+        var (device, plcSoftware) = PlcSoftwareFinder.ResolveUnique(project, plcName);
         var result = new PlcDownloadResultInfo
         {
             PlcName = plcSoftware.Name,
@@ -41,7 +43,7 @@ public static class PlcDownloadService
         };
 
         Console.Error.WriteLine($"[DOWNLOAD] '{result.PlcName}': resolving DownloadProvider...");
-        var provider = ResolveProvider(plcSoftware, project);
+        var provider = ResolveProvider(plcSoftware, device);
         Console.Error.WriteLine($"[DOWNLOAD] '{result.PlcName}': provider={(provider is not null ? "found" : "NOT available")}");
         result.HasDownloadProvider = provider is not null;
         if (provider is null)
@@ -162,25 +164,30 @@ public static class PlcDownloadService
         }
     }
 
-    private static DownloadProvider? ResolveProvider(PlcSoftware plcSoftware, Project project)
+    private static DownloadProvider? ResolveProvider(PlcSoftware plcSoftware, Siemens.Engineering.HW.Device device)
     {
         var direct = TryGetService<DownloadProvider>(plcSoftware);
         if (direct is not null) return direct;
 
-        // Some hardware variants (notably S7-1200 CPUs in nested device groups — exactly the
-        // carousel CPUs in this plant) expose the Online/Download providers ONLY on the CPU
-        // DeviceItem, never on the PlcSoftware. Walk the owning DeviceItem chain upward.
-        foreach (var (device, _) in PlcSoftwareFinder.Enumerate(project))
-        {
-            var item = FindOwningDeviceItem(device.DeviceItems, plcSoftware);
-            while (item is not null)
-            {
-                var service = TryGetService<DownloadProvider>(item);
-                if (service is not null) return service;
-                item = item.Parent as Siemens.Engineering.HW.DeviceItem;
-            }
-        }
+        // S7-1200 CPUs in nested device groups (exactly the carousel CPUs in this plant)
+        // expose the Online/Download providers ONLY on their device items — never on the
+        // PlcSoftware. Walk ALL items of the OWNING device (CPU item, PROFINET interface
+        // items, nested submodules). Deliberately no SoftwareContainer.Software matching:
+        // Openness hands out a DISTINCT wrapper instance per call, so reference equality
+        // never hits (the bug that made every PLC report provider-unavailable).
+        return FindProviderInItems(device.DeviceItems);
+    }
 
+    private static DownloadProvider? FindProviderInItems(Siemens.Engineering.HW.DeviceItemComposition items)
+    {
+        foreach (var item in items)
+        {
+            var service = TryGetService<DownloadProvider>(item);
+            if (service is not null) return service;
+
+            var child = FindProviderInItems(item.DeviceItems);
+            if (child is not null) return child;
+        }
         return null;
     }
 
@@ -189,27 +196,6 @@ public static class PlcDownloadService
     {
         try { return provider.GetService<T>(); }
         catch (EngineeringException) { return null; }
-    }
-
-    private static Siemens.Engineering.HW.DeviceItem? FindOwningDeviceItem(
-        Siemens.Engineering.HW.DeviceItemComposition items, PlcSoftware plcSoftware)
-    {
-        foreach (var item in items)
-        {
-            try
-            {
-                var container = item.GetService<Siemens.Engineering.HW.Features.SoftwareContainer>();
-                if (container?.Software == plcSoftware)
-                {
-                    return item;
-                }
-            }
-            catch (EngineeringException) { /* not a software item */ }
-
-            var child = FindOwningDeviceItem(item.DeviceItems, plcSoftware);
-            if (child is not null) return child;
-        }
-        return null;
     }
 
     private static List<string> StaleBlockNames(PlcSoftware plcSoftware)
