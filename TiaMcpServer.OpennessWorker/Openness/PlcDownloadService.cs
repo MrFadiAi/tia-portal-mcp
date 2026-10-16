@@ -299,26 +299,22 @@ public static class PlcDownloadService
     {
         var typeName = config.GetType().Name;
 
-        // Password prompts (ModuleWriteAccessPassword, OnlinePasswordConfiguration, …) are
-        // NOT Yes/No questions — they need the actual password set on the configuration.
-        // This is the CPU's access password; without it TIA aborts with
-        // "Download configuration … was unhandled".
+        // Password prompts (ModuleWriteAccessPassword, …) are NOT Yes/No questions, and the
+        // download-delegate config carries nothing settable (probed: Parent/IsSecureCommunication/
+        // Message only) — the password is answered through the connection's OnlineLegitimation
+        // handler, armed before Download(). Here we only LOG the state so the failure hint can
+        // name the fix when no password was provided.
         if (typeName.IndexOf("Password", StringComparison.OrdinalIgnoreCase) >= 0)
         {
             var entry = new PlcDownloadPromptInfo
             {
                 Phase = phase,
                 Type = typeName,
-                Answer = string.IsNullOrEmpty(password) ? "(unanswered — no password set)" : "(password set)",
+                Answer = string.IsNullOrEmpty(password) ? "(unanswered — no password set)" : "(answered via Online legitimation)",
             };
-            if (!string.IsNullOrEmpty(password))
-            {
-                entry.Applied = TrySetPassword(config, password!);
-            }
-            else
-            {
-                entry.Why = "the CPU requires an access password — fill the Password field and retry";
-            }
+            entry.Why = string.IsNullOrEmpty(password)
+                ? "the CPU requires an access password — fill the Password field and retry"
+                : "password armed on the connection's OnlineLegitimation handler";
             lock (log) log.Add(entry);
             return;
         }
@@ -352,55 +348,20 @@ public static class PlcDownloadService
         }
     }
 
-    /// <summary>Set the password on a download configuration via reflection — try the
-    /// SetPassword(SecureString) method first (OnlinePasswordConfiguration's documented
-    /// shape), then a settable Password property. Returns false when neither exists.</summary>
-    private static bool TrySetPassword(object config, string password)
-    {
-        var secure = new System.Security.SecureString();
-        foreach (var c in password) secure.AppendChar(c);
-        secure.MakeReadOnly();
-
-        try
-        {
-            var method = config.GetType()
-                .GetMethods()
-                .FirstOrDefault(m => m.Name == "SetPassword" && m.GetParameters().Length == 1);
-            if (method is not null)
-            {
-                var paramType = method.GetParameters()[0].ParameterType;
-                object arg = paramType == typeof(System.Security.SecureString)
-                    ? secure
-                    : (object)password;
-                method.Invoke(config, new[] { arg });
-                return true;
-            }
-
-            var prop = config.GetType().GetProperties().FirstOrDefault(p =>
-                p.Name.IndexOf("Password", StringComparison.OrdinalIgnoreCase) >= 0 && p.CanWrite);
-            if (prop is not null)
-            {
-                prop.SetValue(config, prop.PropertyType == typeof(System.Security.SecureString) ? secure : password);
-                return true;
-            }
-        }
-        catch
-        {
-            return false;
-        }
-        return false;
-    }
-
-    /// <summary>Answer the connection's OnlineLegitimation prompts with the CPU password
-    /// (typed event subscription is impossible in one source tree — V16's
-    /// ConnectionConfiguration has no OnlineLegitimation — so subscribe via reflection; a
-    /// missing event is a clean no-op).</summary>
+    /// <summary>Answer the connection's OnlineLegitimation prompts with the CPU password —
+    /// THE answer channel for ModuleWriteAccessPassword (the download-delegate config itself
+    /// has nothing settable; without this handler TIA aborts with "…was unhandled").
+    /// Subscription via reflection + an expression-built delegate matching the ACTUAL
+    /// signature — OnlineConfigurationDelegate takes ONE parameter (OnlineConfiguration);
+    /// a CreateDelegate on a (sender, config) method silently mismatches and never attaches
+    /// (the exact bug that kept failing live). V16's ConnectionConfiguration has no such
+    /// event — a missing event is a clean no-op there.</summary>
     private static IDisposable? AttachPasswordHandler(object configuration, string? password)
     {
         if (string.IsNullOrEmpty(password)) return null;
 
         var evt = configuration.GetType().GetEvent("OnlineLegitimation");
-        if (evt is null) return null;
+        if (evt is null || evt.EventHandlerType is null) return null;
 
         try
         {
@@ -408,16 +369,20 @@ public static class PlcDownloadService
             foreach (var c in password!) secure.AppendChar(c);
             secure.MakeReadOnly();
 
-            // handler(object? sender, OnlineConfigurationDelegate-ish cfg) — the delegate
-            // signature is (DownloadConfiguration/OnlineConfiguration config); resolve the
-            // parameter type from the event's delegate and build a matching dynamic handler.
-            var invokeParams = evt.EventHandlerType!.GetMethod("Invoke")!.GetParameters();
-            var configParam = invokeParams.Last();
+            var handleMethod = typeof(PlcDownloadService)
+                .GetMethod(nameof(HandleOnlineLegitimation), System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+            if (handleMethod is null) return null;
 
-            var handler = typeof(PlcDownloadService)
-                .GetMethod(nameof(HandleOnlineLegitimation), System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)
-                ?.CreateDelegate(evt.EventHandlerType);
-            if (handler is null) return null;
+            // (OnlineConfiguration cfg) => HandleOnlineLegitimation((object)cfg)
+            var invoke = evt.EventHandlerType.GetMethod("Invoke")!;
+            var delegateParams = invoke.GetParameters();
+            var cfgParam = System.Linq.Expressions.Expression.Parameter(delegateParams[0].ParameterType, "cfg");
+            var body = System.Linq.Expressions.Expression.Call(
+                handleMethod,
+                System.Linq.Expressions.Expression.Convert(cfgParam, typeof(object)));
+            var handler = System.Linq.Expressions.Expression
+                .Lambda(evt.EventHandlerType, body, cfgParam)
+                .Compile();
 
             evt.AddEventHandler(configuration, handler);
             PasswordScope.Configure(secure);
@@ -432,24 +397,21 @@ public static class PlcDownloadService
         }
     }
 
-    private static void HandleOnlineLegitimation(object? sender, object config)
+    private static void HandleOnlineLegitimation(object config)
     {
-        // Matches any single-argument delegate shape; applies the stored password when the
-        // configuration is a password prompt.
-        var name = config?.GetType().Name ?? "";
+        var name = config.GetType().Name;
         if (name.IndexOf("Password", StringComparison.OrdinalIgnoreCase) < 0) return;
         var secure = PasswordScope.Current;
         if (secure is null) return;
 
         try
         {
-            var method = config!.GetType().GetMethods()
-                .FirstOrDefault(m => m.Name == "SetPassword" && m.GetParameters().Length == 1);
-            if (method is not null)
-            {
-                var paramType = method.GetParameters()[0].ParameterType;
-                method.Invoke(config, new[] { paramType == typeof(System.Security.SecureString) ? secure : (object)secure.ToString()! });
-            }
+            // OnlinePasswordConfiguration.SetPassword(SecureString) — verified present on
+            // the real V16 + V18 PublicAPI DLLs.
+            config.GetType()
+                .GetMethods()
+                .FirstOrDefault(m => m.Name == "SetPassword" && m.GetParameters().Length == 1)
+                ?.Invoke(config, new object[] { secure });
         }
         catch { /* TIA will re-prompt via the download delegate */ }
     }
