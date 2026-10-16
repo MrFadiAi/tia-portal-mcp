@@ -24,6 +24,12 @@ public class PlcDownloadResultInfo
     /// <summary>PG/PC routes, best-first (preview diagnostics).</summary>
     public List<string> Routes { get; set; } = new();
 
+    /// <summary>Distinct PG/PC interface names available for this PLC (for the UI's
+    /// interface picker — the plant may only be reachable via a specific adapter, e.g.
+    /// a TAP/VPN adapter whose subnet shares nothing with the PLC subnet, so automatic
+    /// ranking cannot know).</summary>
+    public List<string> RouteInterfaces { get; set; } = new();
+
     /// <summary>The route the download actually used.</summary>
     public string? Route { get; set; }
 

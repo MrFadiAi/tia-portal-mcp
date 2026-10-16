@@ -2261,7 +2261,7 @@ internal static class Program
             };
 
             var result = TiaMcpServer.OpennessWorker.Openness.PlcDownloadService.Download(
-                session.Project, request.PlcName, request.Confirm, options, request.Password);
+                session.Project, request.PlcName, request.Confirm, options, request.Password, request.PgPcInterface);
             return new WorkerResponse
             {
                 Success = true,

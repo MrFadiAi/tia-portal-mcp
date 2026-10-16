@@ -29,7 +29,8 @@ public static class DownloadPlcsTool
         [Description("Stop the PLC before download (default true).")] bool? stopBeforeDownload = null,
         [Description("Only download when all blocks are compiled (default true).")] bool? consistentBlocksOnly = null,
         [Description("Cancel active tests/commissioning sessions on the CPU (default false — someone may be working).")] bool? abortActiveTests = null,
-        [Description("Optional PLC password for protected CPUs.")] string? password = null)
+        [Description("Optional PLC password for protected CPUs.")] string? password = null,
+        [Description("PG/PC interface name (substring match, e.g. 'TAP-Windows Adapter V9') — use when automatic route picking fails, e.g. the plant is behind a VPN/TAP adapter whose subnet shares nothing with the PLC subnet. Find the available names in a readiness preview's routeInterfaces.")] string? pgPcInterface = null)
     {
         // Resolve the target list: explicit names, or every PLC of the open project. Uses the
         // LIGHT scan (composition counting, no per-block attribute reads) — list_plcs walks a
@@ -63,7 +64,7 @@ public static class DownloadPlcsTool
             var json = await workerClient.DownloadPlcAsync(
                 plc, confirm, projectPath: null, tiaVersion,
                 keepActualValues, startAfterDownload, stopBeforeDownload,
-                consistentBlocksOnly, abortActiveTests, password).ConfigureAwait(false);
+                consistentBlocksOnly, abortActiveTests, password, pgPcInterface).ConfigureAwait(false);
 
             if (json.StartsWith("Error:", System.StringComparison.Ordinal))
             {

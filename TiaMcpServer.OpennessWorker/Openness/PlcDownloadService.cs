@@ -25,13 +25,13 @@ namespace TiaMcpServer.OpennessWorker.Openness;
 public static class PlcDownloadService
 {
     public static PlcDownloadResultInfo Preview(Project project, string? plcName)
-        => Run(project, plcName, confirm: false, options: new DownloadPromptOptions(), password: null);
+        => Run(project, plcName, confirm: false, options: new DownloadPromptOptions(), password: null, pgPcInterface: null);
 
-    public static PlcDownloadResultInfo Download(Project project, string? plcName, bool confirm, DownloadPromptOptions options, string? password)
-        => Run(project, plcName, confirm, options, password);
+    public static PlcDownloadResultInfo Download(Project project, string? plcName, bool confirm, DownloadPromptOptions options, string? password, string? pgPcInterface = null)
+        => Run(project, plcName, confirm, options, password, pgPcInterface);
 
     private static PlcDownloadResultInfo Run(
-        Project project, string? plcName, bool confirm, DownloadPromptOptions options, string? password)
+        Project project, string? plcName, bool confirm, DownloadPromptOptions options, string? password, string? pgPcInterface)
     {
         // Resolve the OWNING DEVICE with the software (S7-1200s expose the download
         // provider on their device items, so the device is needed for provider resolution).
@@ -80,6 +80,11 @@ public static class PlcDownloadService
             .OrderByDescending(r => r.Score)
             .Select(r => r.Describe())
             .ToList();
+        result.RouteInterfaces = routes
+            .Select(r => r.PcInterfaceName)
+            .Where(n => !string.IsNullOrWhiteSpace(n))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
 
         if (!confirm)
         {
@@ -115,7 +120,13 @@ public static class PlcDownloadService
             DownloadConfigurationDelegate post = config => AnswerPrompt(config, options, "post", prompts);
             result.Prompts = prompts;
 
-            var route = SelectRoute(configuration);
+            var route = SelectRoute(configuration, pgPcInterface, out var routeError);
+            if (routeError is not null)
+            {
+                result.Ok = false;
+                result.Message = routeError;
+                return result;
+            }
             result.Route = route?.Describe() ?? "(no route selected — raw connection configuration)";
 
             var downloadMethod = provider!.GetType()
@@ -382,9 +393,27 @@ public static class PlcDownloadService
         return routes;
     }
 
-    private static DownloadRoute? SelectRoute(object connectionConfiguration)
+    private static DownloadRoute? SelectRoute(object connectionConfiguration, string? pgPcInterface, out string? error)
     {
-        var ranked = EnumerateRoutes(connectionConfiguration)
+        error = null;
+        var candidates = EnumerateRoutes(connectionConfiguration);
+        if (!string.IsNullOrWhiteSpace(pgPcInterface))
+        {
+            // The plant is often reachable ONLY via one adapter (e.g. a TAP/VPN adapter whose
+            // subnet shares nothing with the PLC subnet — automatic ranking cannot know).
+            var filtered = candidates
+                .Where(r => r.PcInterfaceName.IndexOf(pgPcInterface!, StringComparison.OrdinalIgnoreCase) >= 0)
+                .ToList();
+            if (filtered.Count == 0)
+            {
+                var available = string.Join(" | ", candidates.Select(r => r.PcInterfaceName).Distinct());
+                error = $"No PG/PC interface matches '{pgPcInterface}'. Available: {available}";
+                return null;
+            }
+            candidates = filtered;
+        }
+
+        var ranked = candidates
             .OrderByDescending(r => r.Score) // stable: TIA's enumeration order breaks ties
             .ToList();
         if (ranked.Count == 0) return null;

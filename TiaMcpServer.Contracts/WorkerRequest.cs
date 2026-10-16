@@ -54,6 +54,10 @@ public class WorkerRequest
     public bool? ConsistentBlocksOnly { get; set; }
     public bool? AbortActiveTests { get; set; }
 
+    /// <summary>download_plc: PG/PC interface name filter (substring, case-insensitive) —
+    /// e.g. "TAP-Windows Adapter V9". Null = automatic ranking.</summary>
+    public string? PgPcInterface { get; set; }
+
     /// <summary>get_block_content: DIAGNOSTIC — return the raw tokenized Openness export XML
     /// BEFORE source reconstruction (BlockSourceReconstructor). Used to inspect WHY reconstruction
     /// drops content (e.g. a parameterized STL CALL exporting its parameter pins). Bypasses the
