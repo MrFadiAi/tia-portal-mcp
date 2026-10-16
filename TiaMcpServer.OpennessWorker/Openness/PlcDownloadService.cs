@@ -127,9 +127,13 @@ public static class PlcDownloadService
         // ---- apply ----
         try
         {
+            // CPUs with an access password ask for it during the download (the unhandled
+            // 'ModuleWriteAccessPassword' configuration). Subscribe the legitimation handler
+            // BEFORE Download() so the password is already available when TIA asks.
+            using var passwordScope = AttachPasswordHandler(configuration, password);
             var prompts = new List<PlcDownloadPromptInfo>();
-            DownloadConfigurationDelegate pre = config => AnswerPrompt(config, options, "pre", prompts);
-            DownloadConfigurationDelegate post = config => AnswerPrompt(config, options, "post", prompts);
+            DownloadConfigurationDelegate pre = config => AnswerPrompt(config, options, password, "pre", prompts);
+            DownloadConfigurationDelegate post = config => AnswerPrompt(config, options, password, "post", prompts);
             result.Prompts = prompts;
 
             var route = SelectRoute(configuration, pgPcInterface, out var routeError);
@@ -176,16 +180,24 @@ public static class PlcDownloadService
         catch (TargetInvocationException ex) when (ex.InnerException is not null)
         {
             result.Ok = false;
-            result.Message = "Download failed: " + FullMessage(ex.InnerException) + RouteSuffix(result);
+            result.Message = "Download failed: " + FullMessage(ex.InnerException) + RouteSuffix(result) + PasswordHint(result);
             return result;
         }
         catch (Exception ex)
         {
             result.Ok = false;
-            result.Message = "Download failed: " + FullMessage(ex) + RouteSuffix(result);
+            result.Message = "Download failed: " + FullMessage(ex) + RouteSuffix(result) + PasswordHint(result);
             return result;
         }
     }
+
+    /// <summary>When a password prompt went unanswered, say WHAT to do — the raw TIA error
+    /// ("configuration … was unhandled") never names the missing password.</summary>
+    private static string PasswordHint(PlcDownloadResultInfo result)
+        => result.Prompts.Any(p => p.Type.IndexOf("Password", StringComparison.OrdinalIgnoreCase) >= 0
+                                    && p.Answer.StartsWith("(unanswered", StringComparison.Ordinal))
+            ? " — the CPU requires an access password: enter it in the Password field and retry"
+            : "";
 
     /// <summary>EngineeringException messages carry the real reason after the generic
     /// "'Download' of type ..." prefix, often after a blank line — return the message whole,
@@ -283,9 +295,34 @@ public static class PlcDownloadService
 
     // ---- prompt answering ---------------------------------------------------------------
 
-    private static void AnswerPrompt(object config, DownloadPromptOptions options, string phase, List<PlcDownloadPromptInfo> log)
+    private static void AnswerPrompt(object config, DownloadPromptOptions options, string? password, string phase, List<PlcDownloadPromptInfo> log)
     {
         var typeName = config.GetType().Name;
+
+        // Password prompts (ModuleWriteAccessPassword, OnlinePasswordConfiguration, …) are
+        // NOT Yes/No questions — they need the actual password set on the configuration.
+        // This is the CPU's access password; without it TIA aborts with
+        // "Download configuration … was unhandled".
+        if (typeName.IndexOf("Password", StringComparison.OrdinalIgnoreCase) >= 0)
+        {
+            var entry = new PlcDownloadPromptInfo
+            {
+                Phase = phase,
+                Type = typeName,
+                Answer = string.IsNullOrEmpty(password) ? "(unanswered — no password set)" : "(password set)",
+            };
+            if (!string.IsNullOrEmpty(password))
+            {
+                entry.Applied = TrySetPassword(config, password!);
+            }
+            else
+            {
+                entry.Why = "the CPU requires an access password — fill the Password field and retry";
+            }
+            lock (log) log.Add(entry);
+            return;
+        }
+
         var decision = DownloadPromptPolicy.Decide(typeName, options);
         bool applied = false;
         if (decision.Selection != null)
@@ -313,6 +350,122 @@ public static class PlcDownloadService
                 Why = decision.Why,
             });
         }
+    }
+
+    /// <summary>Set the password on a download configuration via reflection — try the
+    /// SetPassword(SecureString) method first (OnlinePasswordConfiguration's documented
+    /// shape), then a settable Password property. Returns false when neither exists.</summary>
+    private static bool TrySetPassword(object config, string password)
+    {
+        var secure = new System.Security.SecureString();
+        foreach (var c in password) secure.AppendChar(c);
+        secure.MakeReadOnly();
+
+        try
+        {
+            var method = config.GetType()
+                .GetMethods()
+                .FirstOrDefault(m => m.Name == "SetPassword" && m.GetParameters().Length == 1);
+            if (method is not null)
+            {
+                var paramType = method.GetParameters()[0].ParameterType;
+                object arg = paramType == typeof(System.Security.SecureString)
+                    ? secure
+                    : (object)password;
+                method.Invoke(config, new[] { arg });
+                return true;
+            }
+
+            var prop = config.GetType().GetProperties().FirstOrDefault(p =>
+                p.Name.IndexOf("Password", StringComparison.OrdinalIgnoreCase) >= 0 && p.CanWrite);
+            if (prop is not null)
+            {
+                prop.SetValue(config, prop.PropertyType == typeof(System.Security.SecureString) ? secure : password);
+                return true;
+            }
+        }
+        catch
+        {
+            return false;
+        }
+        return false;
+    }
+
+    /// <summary>Answer the connection's OnlineLegitimation prompts with the CPU password
+    /// (typed event subscription is impossible in one source tree — V16's
+    /// ConnectionConfiguration has no OnlineLegitimation — so subscribe via reflection; a
+    /// missing event is a clean no-op).</summary>
+    private static IDisposable? AttachPasswordHandler(object configuration, string? password)
+    {
+        if (string.IsNullOrEmpty(password)) return null;
+
+        var evt = configuration.GetType().GetEvent("OnlineLegitimation");
+        if (evt is null) return null;
+
+        try
+        {
+            var secure = new System.Security.SecureString();
+            foreach (var c in password!) secure.AppendChar(c);
+            secure.MakeReadOnly();
+
+            // handler(object? sender, OnlineConfigurationDelegate-ish cfg) — the delegate
+            // signature is (DownloadConfiguration/OnlineConfiguration config); resolve the
+            // parameter type from the event's delegate and build a matching dynamic handler.
+            var invokeParams = evt.EventHandlerType!.GetMethod("Invoke")!.GetParameters();
+            var configParam = invokeParams.Last();
+
+            var handler = typeof(PlcDownloadService)
+                .GetMethod(nameof(HandleOnlineLegitimation), System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)
+                ?.CreateDelegate(evt.EventHandlerType);
+            if (handler is null) return null;
+
+            evt.AddEventHandler(configuration, handler);
+            PasswordScope.Configure(secure);
+            return new HandlerScope(() =>
+            {
+                try { evt.RemoveEventHandler(configuration, handler); } catch { /* disposing */ }
+            });
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static void HandleOnlineLegitimation(object? sender, object config)
+    {
+        // Matches any single-argument delegate shape; applies the stored password when the
+        // configuration is a password prompt.
+        var name = config?.GetType().Name ?? "";
+        if (name.IndexOf("Password", StringComparison.OrdinalIgnoreCase) < 0) return;
+        var secure = PasswordScope.Current;
+        if (secure is null) return;
+
+        try
+        {
+            var method = config!.GetType().GetMethods()
+                .FirstOrDefault(m => m.Name == "SetPassword" && m.GetParameters().Length == 1);
+            if (method is not null)
+            {
+                var paramType = method.GetParameters()[0].ParameterType;
+                method.Invoke(config, new[] { paramType == typeof(System.Security.SecureString) ? secure : (object)secure.ToString()! });
+            }
+        }
+        catch { /* TIA will re-prompt via the download delegate */ }
+    }
+
+    private static class PasswordScope
+    {
+        private static System.Security.SecureString? _current;
+        public static void Configure(System.Security.SecureString secure) => _current = secure;
+        public static System.Security.SecureString? Current => _current;
+    }
+
+    private sealed class HandlerScope : IDisposable
+    {
+        private Action? _detach;
+        public HandlerScope(Action detach) { _detach = detach; }
+        public void Dispose() { _detach?.Invoke(); _detach = null; }
     }
 
     private static bool SetSelection(object config, string selectionName)
