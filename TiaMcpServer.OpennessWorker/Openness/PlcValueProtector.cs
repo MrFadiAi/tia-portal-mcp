@@ -44,6 +44,10 @@ public static class PlcValueProtector
     private const int Rack = 0;
     private const int Slot = 1;
 
+    // Generous read capacity: DBGet reports the true online size in its ref parameter and
+    // we shrink to it. 64 KB covers every DB an S7-1200/1500 carousel program uses.
+    private const int MaxDbBuffer = 65536;
+
     /// <summary>Snapshot every global DB's live bytes. An empty list with Report.Error set
     /// means the CPU could not be reached — the caller decides whether to proceed
     /// unprotected (the download itself still goes through Openness/TIA).</summary>
@@ -70,28 +74,26 @@ public static class PlcValueProtector
 
             foreach (var (name, number) in GlobalDbNumbers(plcSoftware))
             {
-                var info = new S7Client.S7BlockInfo();
-                if (client.GetAgBlockInfo(S7Client.Block_DB, number, ref info) != 0)
+                // DBGet is the S7-1200-friendly route: it resolves the DB's online size
+                // internally (GetAgBlockInfo, the code-block route, fails per-DB on many
+                // S7-1200 firmwares — which silently produced an empty snapshot once).
+                var size = MaxDbBuffer;
+                var buffer = new byte[size];
+                if (client.DBGet(number, buffer, ref size) != 0)
                 {
-                    report.Skipped.Add($"{name} (DB{number}: not online / info unreadable)");
+                    report.Skipped.Add($"{name} (DB{number}: read failed — {client.ErrorText(client.LastError())})");
                     continue;
                 }
 
-                var size = info.MC7Size;
                 if (size <= 0)
                 {
                     report.Skipped.Add($"{name} (DB{number}: zero size online)");
                     continue;
                 }
 
-                var buffer = new byte[size];
-                if (client.DBRead(number, 0, size, buffer) != 0)
-                {
-                    report.Skipped.Add($"{name} (DB{number}: read failed — {client.ErrorText(client.LastError())})");
-                    continue;
-                }
-
+                Array.Resize(ref buffer, size);
                 snapshots.Add(new DbSnapshot { Name = name, Number = number, Bytes = buffer });
+                Console.Error.WriteLine($"[DOWNLOAD] snapshot DB{number} '{name}': {size} bytes");
             }
 
             report.Protected = snapshots.Count;
@@ -132,14 +134,16 @@ public static class PlcValueProtector
 
             foreach (var snapshot in snapshots)
             {
-                var info = new S7Client.S7BlockInfo();
-                if (client.GetAgBlockInfo(S7Client.Block_DB, snapshot.Number, ref info) != 0 || info.MC7Size != snapshot.Bytes.Length)
+                // Structure guard via DBGet: its ref size reports the CURRENT online size.
+                var currentSize = MaxDbBuffer;
+                var probe = new byte[currentSize];
+                if (client.DBGet(snapshot.Number, probe, ref currentSize) != 0 || currentSize != snapshot.Bytes.Length)
                 {
                     report.Skipped.Add($"{snapshot.Name} (DB{snapshot.Number}: size changed by the download — kept new start values)");
                     continue;
                 }
 
-                var buffer = (byte[])snapshot.Bytes.Clone();
+                var buffer = snapshot.Bytes;
                 if (client.DBWrite(snapshot.Number, 0, buffer.Length, buffer) != 0)
                 {
                     report.Skipped.Add($"{snapshot.Name} (DB{snapshot.Number}: write failed — {client.ErrorText(client.LastError())})");
@@ -147,6 +151,7 @@ public static class PlcValueProtector
                 }
 
                 report.Restored++;
+                Console.Error.WriteLine($"[DOWNLOAD] restored DB{snapshot.Number} '{snapshot.Name}': {buffer.Length} bytes");
             }
         }
         finally

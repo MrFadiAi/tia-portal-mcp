@@ -278,17 +278,21 @@ public static class PlcDownloadService
                     valueReport.Error is null ? Array.Empty<string>() : new[] { valueReport.Error }));
                 Console.Error.WriteLine($"[DOWNLOAD] '{result.PlcName}': value protect {valueReport.Restored}/{valueReport.Protected} DB(s)"
                                         + (string.IsNullOrEmpty(result.ValueNotes) ? "" : " — notes: " + result.ValueNotes));
-                if (valueReport.Restored < valueReport.Protected)
-                {
-                    result.Message += $" [value protect: {valueReport.Restored}/{valueReport.Protected} restored]";
-                }
+                result.Message += $" [value protect via {valueReport.Ip}: {valueReport.Restored}/{valueReport.Protected} DBs restored]";
             }
-            else if (valueProtect && valueReport.Error is not null)
+            else if (valueProtect)
             {
+                // Snapshot produced NOTHING — a connect-level error OR every DB skipped
+                // (the S7-1200 block-info failure mode that once passed silently). Always
+                // loud: the user must know the download ran UNPROTECTED.
+                var reason = valueReport.Error ?? (valueReport.Skipped.Count > 0
+                    ? "no DB could be read: " + string.Join("; ", valueReport.Skipped.Take(3))
+                    : "no global DBs found");
                 result.ValuesProtected = 0;
                 result.ValuesRestored = 0;
-                result.ValueNotes = valueReport.Error;
-                result.Message += $" [value protect UNAVAILABLE: {valueReport.Error}]";
+                result.ValueNotes = reason;
+                result.Message += $" [value protect UNAVAILABLE: {reason}]";
+                Console.Error.WriteLine($"[DOWNLOAD] '{result.PlcName}': VALUE PROTECT UNAVAILABLE — {reason}");
             }
 
             // SHIELD MODE restore — runs on EVERY exit path: the offline project must never
