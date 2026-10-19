@@ -32,7 +32,8 @@ public static class DownloadPlcsTool
         [Description("Optional PLC password for protected CPUs.")] string? password = null,
         [Description("PG/PC interface name (substring match, e.g. 'TAP-Windows Adapter V9') — use when automatic route picking fails, e.g. the plant is behind a VPN/TAP adapter whose subnet shares nothing with the PLC subnet. Find the available names in a readiness preview's routeInterfaces.")] string? pgPcInterface = null,
         [Description("Auto-compile stale (uncompiled) blocks/types before the download — block-scoped, seconds each; a failing compile aborts BEFORE any CPU is touched. Default true.")] bool autoCompile = true,
-        [Description("Download scope: 'shield' (default — global DBs are exported and removed from the offline project for the transfer, then restored: their online values are never touched; code changes transfer) or 'consistent' (whole program — every DB reinitializes with start values).")] string downloadScope = "shield")
+        [Description("Download scope: 'changed' (default) or 'consistent' (whole program).")] string downloadScope = "changed",
+        [Description("Value protect (default true): global DB values are snapshotted over the S7 protocol before the download and written back byte-exactly after — live values survive the transfer. DBs whose structure changed keep their new start values and are named.")] bool valueProtect = true)
     {
         // Resolve the target list: explicit names, or every PLC of the open project. Uses the
         // LIGHT scan (composition counting, no per-block attribute reads) — list_plcs walks a
@@ -66,7 +67,7 @@ public static class DownloadPlcsTool
             var json = await workerClient.DownloadPlcAsync(
                 plc, confirm, projectPath: null, tiaVersion,
                 keepActualValues, startAfterDownload, stopBeforeDownload,
-                consistentBlocksOnly, abortActiveTests, password, pgPcInterface, autoCompile, downloadScope).ConfigureAwait(false);
+                consistentBlocksOnly, abortActiveTests, password, pgPcInterface, autoCompile, downloadScope, valueProtect).ConfigureAwait(false);
 
             if (json.StartsWith("Error:", System.StringComparison.Ordinal))
             {

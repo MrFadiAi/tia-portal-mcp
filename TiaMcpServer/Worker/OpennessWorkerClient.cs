@@ -978,7 +978,8 @@ public class OpennessWorkerClient
         string? password = null,
         string? pgPcInterface = null,
         bool? autoCompile = null,
-        string? downloadScope = null)
+        string? downloadScope = null,
+        bool? valueProtect = null)
     {
         return SendBoundProjectRequestAsync(
             "download_plc",
@@ -996,6 +997,7 @@ public class OpennessWorkerClient
                 request.PgPcInterface = pgPcInterface;
                 request.AutoCompile = autoCompile;
                 request.DownloadScope = downloadScope;
+                request.ValueProtect = valueProtect;
             },
             "{}",
             tiaVersion);

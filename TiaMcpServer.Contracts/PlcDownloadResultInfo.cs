@@ -30,6 +30,12 @@ public class PlcDownloadResultInfo
     public int ShieldRestored { get; set; }
     public string? ShieldNotes { get; set; }
 
+    /// <summary>Value protect: global DBs snapshotted over S7 before the download and
+    /// written back byte-exactly after — live values survive the full-program transfer.</summary>
+    public int ValuesProtected { get; set; }
+    public int ValuesRestored { get; set; }
+    public string? ValueNotes { get; set; }
+
     /// <summary>PG/PC routes, best-first (preview diagnostics).</summary>
     public List<string> Routes { get; set; } = new();
 

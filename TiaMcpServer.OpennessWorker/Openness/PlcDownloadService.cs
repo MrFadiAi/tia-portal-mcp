@@ -25,13 +25,13 @@ namespace TiaMcpServer.OpennessWorker.Openness;
 public static class PlcDownloadService
 {
     public static PlcDownloadResultInfo Preview(Project project, string? plcName)
-        => Run(project, plcName, confirm: false, options: new DownloadPromptOptions(), password: null, pgPcInterface: null, autoCompile: true);
+        => Run(project, plcName, confirm: false, options: new DownloadPromptOptions(), password: null, pgPcInterface: null, autoCompile: true, valueProtect: false);
 
-    public static PlcDownloadResultInfo Download(Project project, string? plcName, bool confirm, DownloadPromptOptions options, string? password, string? pgPcInterface = null, bool autoCompile = true)
-        => Run(project, plcName, confirm, options, password, pgPcInterface, autoCompile);
+    public static PlcDownloadResultInfo Download(Project project, string? plcName, bool confirm, DownloadPromptOptions options, string? password, string? pgPcInterface = null, bool autoCompile = true, bool valueProtect = true)
+        => Run(project, plcName, confirm, options, password, pgPcInterface, autoCompile, valueProtect);
 
     private static PlcDownloadResultInfo Run(
-        Project project, string? plcName, bool confirm, DownloadPromptOptions options, string? password, string? pgPcInterface, bool autoCompile)
+        Project project, string? plcName, bool confirm, DownloadPromptOptions options, string? password, string? pgPcInterface, bool autoCompile, bool valueProtect)
     {
         // Resolve the OWNING DEVICE with the software (S7-1200s expose the download
         // provider on their device items, so the device is needed for provider resolution).
@@ -156,10 +156,19 @@ public static class PlcDownloadService
         }
 
         // ---- apply ----
-        // SHIELD MODE (scope "shield"): export the global DBs, delete them offline (out of
-        // the download scope), download, re-import in finally — online DBs and their live
-        // values are never in the payload. Everything below the shield/unshield pair runs
-        // inside its try/finally so the offline project is restored even on failure.
+        // VALUE PROTECT (default): the Openness download reinitializes DBs (no keep-values
+        // knob exists); snapshot the global DBs over S7 BEFORE the transfer and write the
+        // bytes back AFTER — the caller's values survive a full-program download. The
+        // restore runs in finally so values are written back even when the download fails
+        // (values are orthogonal to code state).
+        var valueReport = new PlcValueProtector.Report();
+        var valueSnapshots = valueProtect
+            ? PlcValueProtector.Snapshot(device, plcSoftware, valueReport)
+            : new List<PlcValueProtector.DbSnapshot>();
+
+        // SHIELD MODE (scope "shield", alternative): export the global DBs, delete them
+        // offline (out of the download scope), download, re-import in finally — online DBs
+        // and their live values are never in the payload.
         List<PlcDbShield.ShieldedDb> shieldedDbs;
         PlcDbShield.ShieldReport? shield;
         if (options.IsShieldScope)
@@ -257,8 +266,33 @@ public static class PlcDownloadService
         }
         finally
         {
-            // SHIELD MODE restore — runs on EVERY exit path (success, failure, abort): the
-            // offline project must never be left with its DBs deleted.
+            // VALUE PROTECT restore — runs on EVERY exit path (success, failure, abort):
+            // values are orthogonal to code state, so they go back regardless.
+            if (valueProtect && valueSnapshots.Count > 0)
+            {
+                Console.Error.WriteLine($"[DOWNLOAD] '{result.PlcName}': restoring {valueSnapshots.Count} DB value snapshot(s)...");
+                PlcValueProtector.Restore(device, valueSnapshots, valueReport);
+                result.ValuesProtected = valueReport.Protected;
+                result.ValuesRestored = valueReport.Restored;
+                result.ValueNotes = string.Join("; ", valueReport.Skipped.Concat(
+                    valueReport.Error is null ? Array.Empty<string>() : new[] { valueReport.Error }));
+                Console.Error.WriteLine($"[DOWNLOAD] '{result.PlcName}': value protect {valueReport.Restored}/{valueReport.Protected} DB(s)"
+                                        + (string.IsNullOrEmpty(result.ValueNotes) ? "" : " — notes: " + result.ValueNotes));
+                if (valueReport.Restored < valueReport.Protected)
+                {
+                    result.Message += $" [value protect: {valueReport.Restored}/{valueReport.Protected} restored]";
+                }
+            }
+            else if (valueProtect && valueReport.Error is not null)
+            {
+                result.ValuesProtected = 0;
+                result.ValuesRestored = 0;
+                result.ValueNotes = valueReport.Error;
+                result.Message += $" [value protect UNAVAILABLE: {valueReport.Error}]";
+            }
+
+            // SHIELD MODE restore — runs on EVERY exit path: the offline project must never
+            // be left with its DBs deleted.
             if (shield is not null)
             {
                 PlcDbShield.Unshield(shieldedDbs, shield);

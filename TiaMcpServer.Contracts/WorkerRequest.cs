@@ -67,6 +67,10 @@ public class WorkerRequest
     /// "changed".</summary>
     public string? DownloadScope { get; set; }
 
+    /// <summary>download_plc: snapshot global DB values over S7 before the download and
+    /// restore them after (the keep-values mechanism around the Openness gap). Default true.</summary>
+    public bool? ValueProtect { get; set; }
+
     /// <summary>get_block_content: DIAGNOSTIC — return the raw tokenized Openness export XML
     /// BEFORE source reconstruction (BlockSourceReconstructor). Used to inspect WHY reconstruction
     /// drops content (e.g. a parameterized STL CALL exporting its parameter pins). Bypasses the

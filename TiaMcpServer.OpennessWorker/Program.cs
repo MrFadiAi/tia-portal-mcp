@@ -2253,7 +2253,7 @@ internal static class Program
 
             var options = new TiaMcpServer.OpennessWorker.Openness.DownloadPromptOptions
             {
-                Scope = string.IsNullOrWhiteSpace(request.DownloadScope) ? "shield" : request.DownloadScope!,
+                Scope = string.IsNullOrWhiteSpace(request.DownloadScope) ? "changed" : request.DownloadScope!,
                 KeepActualValues = request.KeepActualValues ?? true,
                 StartAfterDownload = request.StartAfterDownload ?? true,
                 StopBeforeDownload = request.StopBeforeDownload ?? true,
@@ -2262,7 +2262,7 @@ internal static class Program
             };
 
             var result = TiaMcpServer.OpennessWorker.Openness.PlcDownloadService.Download(
-                session.Project, request.PlcName, request.Confirm, options, request.Password, request.PgPcInterface, request.AutoCompile ?? true);
+                session.Project, request.PlcName, request.Confirm, options, request.Password, request.PgPcInterface, request.AutoCompile ?? true, request.ValueProtect ?? true);
             return new WorkerResponse
             {
                 Success = true,
