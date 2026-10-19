@@ -209,6 +209,18 @@ public static class PlcDownloadService
             result.Message = $"Download {downloadResult.State}: {downloadResult.ErrorCount} error(s), {downloadResult.WarningCount} warning(s). Route: {result.Route}";
             return result;
         }
+        catch (DownloadAbortException ex)
+        {
+            result.Ok = false;
+            result.Message = "Download ABORTED before transfer — nothing was changed on the CPU: " + ex.Message + RouteSuffix(result);
+            return result;
+        }
+        catch (TargetInvocationException ex) when (ex.InnerException is DownloadAbortException abort)
+        {
+            result.Ok = false;
+            result.Message = "Download ABORTED before transfer — nothing was changed on the CPU: " + abort.Message + RouteSuffix(result);
+            return result;
+        }
         catch (TargetInvocationException ex) when (ex.InnerException is not null)
         {
             result.Ok = false;
@@ -221,6 +233,14 @@ public static class PlcDownloadService
             result.Message = "Download failed: " + FullMessage(ex) + RouteSuffix(result) + HandlerSuffix(result) + PasswordHint(result);
             return result;
         }
+    }
+
+    /// <summary>Raised inside a download prompt delegate to abort the download BEFORE the
+    /// transfer — the fail-safe path for keep-actual-values (never guess enum semantics
+    /// when the user's DB values are at stake).</summary>
+    private sealed class DownloadAbortException : Exception
+    {
+        public DownloadAbortException(string message) : base(message) { }
     }
 
     /// <summary>When a password prompt went unanswered, say WHAT to do — the raw TIA error
@@ -371,10 +391,39 @@ public static class PlcDownloadService
         }
 
         var decision = DownloadPromptPolicy.Decide(typeName, options);
+        if (decision.AbortRequested)
+        {
+            var abortEntry = new PlcDownloadPromptInfo
+            {
+                Phase = phase,
+                Type = typeName,
+                Answer = "(download aborted)",
+                Why = decision.Why,
+            };
+            lock (log) log.Add(abortEntry);
+            throw new DownloadAbortException(decision.Why);
+        }
+
         bool applied = false;
         if (decision.Selection != null)
         {
             applied = SetSelection(config, decision.Selection);
+            // FAIL-SAFE for the values-critical selection: if KeepActualValues cannot be
+            // applied on THIS TIA version (enum member differs), abort rather than let the
+            // download continue on TIA's default — which reinitialized live DBs once.
+            if (!applied
+                && decision.Selection.IndexOf("KeepActualValues", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                var entry = new PlcDownloadPromptInfo
+                {
+                    Phase = phase,
+                    Type = typeName,
+                    Answer = $"(selection '{decision.Selection}' not applicable — download aborted)",
+                    Why = "could not apply KeepActualValues on this TIA version; aborting rather than risk reinitialization",
+                };
+                lock (log) log.Add(entry);
+                throw new DownloadAbortException(entry.Why);
+            }
         }
         else if (decision.Checked != null)
         {

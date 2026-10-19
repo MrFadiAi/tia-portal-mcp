@@ -33,11 +33,14 @@ public class DownloadPromptPolicyTests
     }
 
     [Fact]
-    public void KeepActualValues_Declines_Reinitialization_Refusing_The_Download_Instead()
+    public void KeepActualValues_Aborts_A_Reinitialization_Requiring_Download()
     {
+        // Live lesson (2026-10-20): the old "NoAction" answer let the download proceed and
+        // the user's DBs were reinitialized. keep=true must ABORT, not guess enum semantics.
         var decision = DownloadPromptPolicy.Decide("DataBlockReinitialization", Defaults);
-        Assert.Equal("NoAction", decision.Selection);
-        Assert.Contains("refuses", decision.Why);
+        Assert.True(decision.AbortRequested);
+        Assert.Null(decision.Selection);
+        Assert.Contains("aborting", decision.Why);
     }
 
     [Fact]

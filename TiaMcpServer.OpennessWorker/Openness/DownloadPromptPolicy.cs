@@ -22,6 +22,12 @@ public sealed class DownloadPromptDecision
     public bool? Checked { get; set; }
     public string Why { get; set; } = "";
 
+    /// <summary>Abort the download instead of answering — used when answering cannot
+    /// guarantee the user's intent (e.g. keep-actual-values is requested but the program
+    /// cannot load without reinitializing). Guessing enum semantics here WIPED a user's
+    /// live DBs once (2026-10-20); this flag makes refusal explicit.</summary>
+    public bool AbortRequested { get; set; }
+
     public bool Answers => Selection != null || Checked != null;
 }
 
@@ -52,11 +58,18 @@ public static class DownloadPromptPolicy
             case "StartBackupModules":
                 return Select(d, o.StartAfterDownload ? "StartModule" : "NoAction", "startAfterDownload=" + o.StartAfterDownload);
             case "DataBlockReinitialization":
-                // Asked when the program cannot load WITHOUT reinitializing: keeping actual
-                // values means declining — TIA refuses the download rather than losing values.
-                return o.KeepActualValues
-                    ? Select(d, "NoAction", "keepActualValues=true: do not reinitialize; TIA refuses the download instead")
-                    : Select(d, "StopPlcAndReinitialize", "keepActualValues=false: stop the PLC and reset all values, including retain data");
+                // Asked when the program CANNOT load without reinitializing. The old answer
+                // ("NoAction" = decline, download refused) was an unverified interpretation —
+                // live, it let the download proceed and the user's DBs were reinitialized
+                // (2026-10-20). With keep=true we now ABORT explicitly instead of trusting
+                // enum semantics; only keep=false consents to the wipe.
+                if (o.KeepActualValues)
+                {
+                    d.AbortRequested = true;
+                    d.Why = "keeping actual values is requested, but this download requires reinitialization — aborting rather than risk wiping DB values (retry with Keep actual values OFF to consent)";
+                    return d;
+                }
+                return Select(d, "StopPlcAndReinitialize", "keepActualValues=false: stop the PLC and reset all values, including retain data");
             case "DataBlockReinitializationOrKeepActualValues":
                 return Select(d, o.KeepActualValues ? "KeepActualValues" : "StopPlcAndReinitialize", "keepActualValues=" + o.KeepActualValues);
             case "ConsistentBlocksDownload":
