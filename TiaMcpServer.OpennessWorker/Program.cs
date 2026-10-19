@@ -2253,7 +2253,7 @@ internal static class Program
 
             var options = new TiaMcpServer.OpennessWorker.Openness.DownloadPromptOptions
             {
-                Scope = string.IsNullOrWhiteSpace(request.DownloadScope) ? "changed" : request.DownloadScope!,
+                Scope = string.IsNullOrWhiteSpace(request.DownloadScope) ? "shield" : request.DownloadScope!,
                 KeepActualValues = request.KeepActualValues ?? true,
                 StartAfterDownload = request.StartAfterDownload ?? true,
                 StopBeforeDownload = request.StopBeforeDownload ?? true,

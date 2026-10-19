@@ -24,6 +24,12 @@ public class PlcDownloadResultInfo
     /// <summary>Items auto-compiled before the download (autoCompile on).</summary>
     public List<string> CompiledBlocks { get; set; } = new();
 
+    /// <summary>Shield mode: DBs exported+deleted offline (out of the download scope) and
+    /// re-imported after — their online values were never in the transfer.</summary>
+    public int ShieldedDbs { get; set; }
+    public int ShieldRestored { get; set; }
+    public string? ShieldNotes { get; set; }
+
     /// <summary>PG/PC routes, best-first (preview diagnostics).</summary>
     public List<string> Routes { get; set; } = new();
 

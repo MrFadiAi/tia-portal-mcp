@@ -32,7 +32,7 @@ public static class DownloadPlcsTool
         [Description("Optional PLC password for protected CPUs.")] string? password = null,
         [Description("PG/PC interface name (substring match, e.g. 'TAP-Windows Adapter V9') — use when automatic route picking fails, e.g. the plant is behind a VPN/TAP adapter whose subnet shares nothing with the PLC subnet. Find the available names in a readiness preview's routeInterfaces.")] string? pgPcInterface = null,
         [Description("Auto-compile stale (uncompiled) blocks/types before the download — block-scoped, seconds each; a failing compile aborts BEFORE any CPU is touched. Default true.")] bool autoCompile = true,
-        [Description("Download scope: 'changed' (default — delta download: only changed blocks transfer, unchanged DBs keep their live values, like the TIA UI) or 'consistent' (whole consistent program — every DB reinitializes with start values).")] string downloadScope = "changed")
+        [Description("Download scope: 'shield' (default — global DBs are exported and removed from the offline project for the transfer, then restored: their online values are never touched; code changes transfer) or 'consistent' (whole program — every DB reinitializes with start values).")] string downloadScope = "shield")
     {
         // Resolve the target list: explicit names, or every PLC of the open project. Uses the
         // LIGHT scan (composition counting, no per-block attribute reads) — list_plcs walks a

@@ -22,6 +22,12 @@ public sealed class DownloadPromptOptions
     public bool AbortActiveTests { get; set; }
 
     public bool IsDeltaScope => string.Equals(Scope, "changed", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Shield mode: global DBs are exported+deleted offline before the download
+    /// (out of the transfer scope) and re-imported after — online DB values untouched.
+    /// The deletion breaks offline consistency on purpose, so the download MUST take the
+    /// all-blocks route and must never recompile.</summary>
+    public bool IsShieldScope => string.Equals(Scope, "shield", StringComparison.OrdinalIgnoreCase);
 }
 
 public sealed class DownloadPromptDecision
@@ -82,6 +88,11 @@ public static class DownloadPromptPolicy
             case "DataBlockReinitializationOrKeepActualValues":
                 return Select(d, o.KeepActualValues ? "KeepActualValues" : "StopPlcAndReinitialize", "keepActualValues=" + o.KeepActualValues);
             case "ConsistentBlocksDownload":
+                if (o.IsShieldScope)
+                {
+                    d.Why = "shield scope: left unanswered — the DBs are out of the offline software, consistency is deliberately broken; the all-blocks route carries the transfer";
+                    return d;
+                }
                 if (o.IsDeltaScope)
                 {
                     // DELTA download: left unanswered on purpose — answering ConsistentDownload
@@ -94,6 +105,10 @@ public static class DownloadPromptPolicy
                 }
                 return Select(d, "ConsistentDownload", "download the consistent program");
             case "AllBlocksDownload":
+                if (o.IsShieldScope)
+                {
+                    return Select(d, "DownloadAllBlocks", "shield scope: download everything present offline (DBs are shielded out) as-is, without recompiling");
+                }
                 if (o.IsDeltaScope)
                 {
                     d.Why = "delta scope: left unanswered — changed-only transfer";

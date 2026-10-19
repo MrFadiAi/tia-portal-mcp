@@ -156,8 +156,30 @@ public static class PlcDownloadService
         }
 
         // ---- apply ----
+        // SHIELD MODE (scope "shield"): export the global DBs, delete them offline (out of
+        // the download scope), download, re-import in finally — online DBs and their live
+        // values are never in the payload. Everything below the shield/unshield pair runs
+        // inside its try/finally so the offline project is restored even on failure.
+        List<PlcDbShield.ShieldedDb> shieldedDbs;
+        PlcDbShield.ShieldReport? shield;
+        if (options.IsShieldScope)
+        {
+            shield = PlcDbShield.Shield(plcSoftware, out shieldedDbs);
+        }
+        else
+        {
+            shield = null;
+            shieldedDbs = new List<PlcDbShield.ShieldedDb>();
+        }
         try
         {
+            // Shield mode deliberately breaks offline consistency (DBs are gone) — the
+            // download MUST take the all-blocks route and never tries to recompile.
+            if (options.IsShieldScope)
+            {
+                options.ConsistentBlocksOnly = false;
+            }
+
             // CPUs with an access password ask for it during the download (the unhandled
             // 'ModuleWriteAccessPassword' configuration). Subscribe the legitimation handler
             // BEFORE Download() so the password is already available when TIA asks.
@@ -232,6 +254,21 @@ public static class PlcDownloadService
             result.Ok = false;
             result.Message = "Download failed: " + FullMessage(ex) + RouteSuffix(result) + HandlerSuffix(result) + PasswordHint(result);
             return result;
+        }
+        finally
+        {
+            // SHIELD MODE restore — runs on EVERY exit path (success, failure, abort): the
+            // offline project must never be left with its DBs deleted.
+            if (shield is not null)
+            {
+                PlcDbShield.Unshield(shieldedDbs, shield);
+                result.ShieldedDbs = shield.Shielded;
+                result.ShieldRestored = shield.Reimported;
+                result.ShieldNotes = string.Join("; ",
+                    shield.FailedToExport.Concat(shield.FailedToReimport));
+                Console.Error.WriteLine($"[DOWNLOAD] '{result.PlcName}': shield restored {shield.Reimported}/{shield.Shielded} DB(s)"
+                                        + (string.IsNullOrEmpty(result.ShieldNotes) ? "" : " — issues: " + result.ShieldNotes));
+            }
         }
     }
 
