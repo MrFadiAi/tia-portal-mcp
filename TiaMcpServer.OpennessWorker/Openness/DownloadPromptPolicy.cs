@@ -5,6 +5,13 @@ namespace TiaMcpServer.OpennessWorker.Openness;
 /// <summary>How a download was asked to answer the download dialog's questions.</summary>
 public sealed class DownloadPromptOptions
 {
+    /// <summary>"consistent" (default, proven): answer ConsistentBlocksDownload →
+    /// ConsistentDownload — the WHOLE consistent program transfers, DBs reinitialize with
+    /// start values. "changed": leave the block-scope configs unanswered so TIA performs its
+    /// default DELTA download — only changed blocks transfer and unchanged DBs (values
+    /// included) are not touched, matching the TIA UI behavior.</summary>
+    public string Scope { get; set; } = "consistent";
+
     public bool KeepActualValues { get; set; } = true;
     public bool StartAfterDownload { get; set; } = true;
     public bool StopBeforeDownload { get; set; } = true;
@@ -13,6 +20,8 @@ public sealed class DownloadPromptOptions
     /// <summary>Accept cancelling active test and commissioning functions (a running trace,
     /// a forced value, a commissioning session) so the download can go ahead.</summary>
     public bool AbortActiveTests { get; set; }
+
+    public bool IsDeltaScope => string.Equals(Scope, "changed", StringComparison.OrdinalIgnoreCase);
 }
 
 public sealed class DownloadPromptDecision
@@ -73,8 +82,23 @@ public static class DownloadPromptPolicy
             case "DataBlockReinitializationOrKeepActualValues":
                 return Select(d, o.KeepActualValues ? "KeepActualValues" : "StopPlcAndReinitialize", "keepActualValues=" + o.KeepActualValues);
             case "ConsistentBlocksDownload":
+                if (o.IsDeltaScope)
+                {
+                    // DELTA download: left unanswered on purpose — answering ConsistentDownload
+                    // forces the WHOLE program (every DB reinitialized with start values; the
+                    // live wipe, 2026-10-20). Unanswered, TIA performs its default changed-only
+                    // transfer: unchanged DBs are not touched and keep their values, exactly
+                    // like the TIA UI download.
+                    d.Why = "delta scope: left unanswered — TIA downloads changed blocks only";
+                    return d;
+                }
                 return Select(d, "ConsistentDownload", "download the consistent program");
             case "AllBlocksDownload":
+                if (o.IsDeltaScope)
+                {
+                    d.Why = "delta scope: left unanswered — changed-only transfer";
+                    return d;
+                }
                 if (o.ConsistentBlocksOnly)
                 {
                     d.Why = "consistentBlocksOnly=true: left unanswered";
