@@ -166,14 +166,40 @@ public static class PlcDownloadService
             ? PlcValueProtector.Snapshot(device, plcSoftware, valueReport)
             : new List<PlcValueProtector.DbSnapshot>();
 
-        // SHIELD MODE (scope "shield", alternative): export the global DBs, delete them
-        // offline (out of the download scope), download, re-import in finally — online DBs
-        // and their live values are never in the payload.
+        // CHANGED-ONLY (scope "changed", the default) and SHIELD (scope "shield"):
+        // export the UNCHANGED global DBs, delete them offline (out of the download
+        // scope), download, re-import in finally. "Unchanged" = no code/interface/
+        // creation timestamp newer than the last download THIS tool performed (per-PLC
+        // marker, persisted) — DBs the user edited since stay in scope and reinitialize,
+        // exactly the requested changed-only semantics. scope "shield" shields ALL global
+        // DBs regardless; first baseline (no marker) shields none.
         List<PlcDbShield.ShieldedDb> shieldedDbs;
         PlcDbShield.ShieldReport? shield;
-        if (options.IsShieldScope)
+        var projectName = project.Name;
+        if (options.IsShieldScope || options.IsDeltaScope)
         {
-            shield = PlcDbShield.Shield(plcSoftware, out shieldedDbs);
+            var marker = DownloadMarker.Get(projectName, result.PlcName);
+            Func<Siemens.Engineering.SW.Blocks.GlobalDB, bool>? unchanged = null;
+            if (options.IsDeltaScope && marker is not null)
+            {
+                var stamp = marker.Value;
+                unchanged = db =>
+                {
+                    try
+                    {
+                        return db.CodeModifiedDate <= stamp
+                               && db.InterfaceModifiedDate <= stamp
+                               && db.CreationDate <= stamp
+                               && db.IsConsistent;
+                    }
+                    catch (EngineeringException)
+                    {
+                        return false; // unreadable state — keep it in scope
+                    }
+                };
+            }
+            Console.Error.WriteLine($"[DOWNLOAD] '{result.PlcName}': changed-only shield (marker={(marker?.ToString("yyyy-MM-dd HH:mm:ss")) ?? "none — baseline"})");
+            shield = PlcDbShield.Shield(plcSoftware, out shieldedDbs, unchanged);
         }
         else
         {
@@ -182,9 +208,9 @@ public static class PlcDownloadService
         }
         try
         {
-            // Shield mode deliberately breaks offline consistency (DBs are gone) — the
-            // download MUST take the all-blocks route and never tries to recompile.
-            if (options.IsShieldScope)
+            // Shield/changed-only deliberately breaks offline consistency (DBs are gone) —
+            // the download MUST take the all-blocks route and never tries to recompile.
+            if (options.IsShieldScope || options.IsDeltaScope)
             {
                 options.ConsistentBlocksOnly = false;
             }
@@ -306,6 +332,14 @@ public static class PlcDownloadService
                     shield.FailedToExport.Concat(shield.FailedToReimport));
                 Console.Error.WriteLine($"[DOWNLOAD] '{result.PlcName}': shield restored {shield.Reimported}/{shield.Shielded} DB(s)"
                                         + (string.IsNullOrEmpty(result.ShieldNotes) ? "" : " — issues: " + result.ShieldNotes));
+            }
+
+            // Record the download marker ONLY on success — the next changed-only download
+            // trusts everything older than this moment to be online-identical.
+            if (result.Ok && !string.IsNullOrEmpty(projectName))
+            {
+                DownloadMarker.Set(projectName!, result.PlcName);
+                Console.Error.WriteLine($"[DOWNLOAD] '{result.PlcName}': download marker updated");
             }
         }
     }

@@ -46,8 +46,10 @@ public static class PlcDbShield
     /// <summary>Export every global DB (per group, preserving folder location) to a temp
     /// folder, then delete it offline. Know-how-protected DBs cannot be exported — they are
     /// skipped and named (they stay in the download scope). Instance DBs are never shielded
-    /// (they belong to their FBs; deleting them breaks the FB instance).</summary>
-    public static ShieldReport Shield(PlcSoftware plcSoftware, out List<ShieldedDb> shielded)
+    /// (they belong to their FBs; deleting them breaks the FB instance).
+    /// <paramref name="shouldShield"/> gates per DB (null = shield all) — the changed-only
+    /// download passes "unchanged since the last download marker".</summary>
+    public static ShieldReport Shield(PlcSoftware plcSoftware, out List<ShieldedDb> shielded, Func<GlobalDB, bool>? shouldShield = null)
     {
         var report = new ShieldReport();
         var folder = Path.Combine(Path.GetTempPath(), "tia-mcp-shield-" + Guid.NewGuid().ToString("N"));
@@ -70,6 +72,11 @@ public static class PlcDbShield
             catch (EngineeringException)
             {
                 continue;
+            }
+
+            if (shouldShield is not null && !shouldShield(db))
+            {
+                continue; // changed (or first baseline) — stays in the download scope
             }
 
             var file = Path.Combine(folder, $"{number:D5}_{Sanitize(name)}.xml");
